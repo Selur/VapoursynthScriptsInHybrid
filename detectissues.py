@@ -155,6 +155,15 @@ def _crop(clip: vs.VideoNode, crop: Optional[Sequence[int]]) -> vs.VideoNode:
     return core.std.Crop(clip, left, right, top, bottom)
 
 
+def _grid_crop(clip: vs.VideoNode, crop: Optional[Sequence[int]]) -> Optional[List[int]]:
+    '''The crop rounded up to the chroma subsampling, so that luma and chroma stay aligned.'''
+    if not crop:
+        return None
+    sw, sh = clip.format.subsampling_w, clip.format.subsampling_h
+    steps = [max(2, 1 << sw), max(2, 1 << sh), max(2, 1 << sw), max(2, 1 << sh)]
+    return [-(-int(v) // step) * step for v, step in zip(crop, steps)]
+
+
 def _plane_crop(clip: vs.VideoNode, plane: int, crop: Optional[Sequence[int]]) -> Optional[List[int]]:
     if not crop or plane == 0:
         return list(crop) if crop else None
@@ -1026,6 +1035,8 @@ def detect_aliasing(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, 
     clip = _prepare(clip)
     picked = _without(_frames(clip, frames, samples, skip), exclude)
     y = _splice(_crop(_raw(clip), crop), picked)
+    # nnedi3 rebuilds every other line and needs an even line count in both orientations
+    y = core.std.Crop(y, right=y.width % 2, bottom=y.height % 2)
     stats: List[Tuple[vs.VideoNode, List[str]]] = []
     for orientation in ('h', 'v'):
         src = y if orientation == 'h' else core.std.Transpose(y)
@@ -1326,10 +1337,13 @@ def detect_native_resolution(clip: vs.VideoNode, frames: Optional[Sequence[int]]
 
 # ---------------------------------------------------------------- p: static overlays
 
+OVERLAY_SHARE = 0.025
+
+
 def detect_static_overlay(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, groups: int = 6, skip: float = 0.03,
                           crop: Optional[Sequence[int]] = None, samples: int = 24,
                           progress: Progress = None) -> Dict[str, Any]:
-    '''Edges that stay put over 16 frames while the picture around them moves, per cell of a 3x3 grid.'''
+    '''Edges that stay over 16 frames in most moving scenes, per cell of a 3x3 grid (logos, fixed overlays).'''
     clip = _prepare(clip)
     y = _crop(_raw(clip), crop)
     span = 45
@@ -1338,41 +1352,37 @@ def detect_static_overlay(clip: vs.VideoNode, frames: Optional[Sequence[int]] = 
     starts = [n for n in _frames(clip, frames, max(samples, groups * 4), skip) if n + span < clip.num_frames]
     starts = starts[::max(1, len(starts) // groups)][:groups]
     letters = ['x', 'y', 'z'] + [chr(c) for c in range(ord('a'), ord('w'))]
-    expr_max = ' '.join(letters[:16][:2]) + ' max ' + ' '.join('%s max' % l for l in letters[2:16])
     expr_min = ' '.join(letters[:16][:2]) + ' min ' + ' '.join('%s min' % l for l in letters[2:16])
-    cells = []
+    masks = []
     for start in starts:
         inputs = [y[start + 3 * k] for k in range(16)]
-        spread = core.std.Expr(inputs, expr_max + ' ' + expr_min + ' -')
-        static = core.std.Expr([spread, _edges(inputs[0], 0.15)], 'x %g < y and 1 0 ?' % _unit(3, clip))
-        moving = _props(core.std.PlaneStats(inputs[0], inputs[-1], prop='M'))['MDiff']
-        if moving < 0.02:
+        if _props(core.std.PlaneStats(inputs[0], inputs[-1], prop='M'))['MDiff'] < 0.02:
             continue
-        shares = []
-        for cy in range(3):
-            for cx in range(3):
-                cell = core.std.CropAbs(static, y.width // 3, y.height // 3, cx * (y.width // 3), cy * (y.height // 3))
-                shares.append(_props(core.std.PlaneStats(cell, prop='S'))['SAverage'])
-        cells.append((start, shares))
+        # edges present in all 16 frames: translucent logos change their values, not their outline
+        masks.append(core.std.Expr([_edges(c, 0.1) for c in inputs], expr_min))
         if progress:
-            progress('staticOverlay', len(cells), len(starts))
+            progress('staticOverlay', len(masks), len(starts))
     findings: List[Dict[str, Any]] = []
-    flagged: Dict[int, List[int]] = {}
-    for start, shares in cells:
-        typical = sorted(shares)[4]
-        for i, share in enumerate(shares):
-            if i != 4 and share > 0.003 and share > 4 * max(typical, 1e-4):
-                flagged.setdefault(i, []).append(start)
-    for cell, starts_hit in flagged.items():
-        if len(starts_hit) >= max(2, len(cells) // 2):
-            cx, cy = cell % 3, cell // 3
-            region = {'left': cx * (y.width // 3) + (int(crop[0]) if crop else 0),
-                      'top': cy * (y.height // 3) + (int(crop[1]) if crop else 0),
-                      'width': y.width // 3, 'height': y.height // 3, 'cell': cell}
-            findings.append(_finding('staticOverlay', 0.4, _merge(starts_hit, clip.num_frames), starts_hit, len(starts_hit) / len(cells),
-                                     'fixed edges in grid cell %d in %d of %d moving scenes' % (cell, len(starts_hit), len(cells)),
-                                     region=region, fix={'kind': 'delogo', 'args': {'region': region}}))
-    return _result('staticOverlay', frames=len(cells) * 16, findings=findings)
+    if len(masks) < 3:
+        return _result('staticOverlay', 'skipped', 'fewer than 3 moving scenes', frames=len(masks) * 16)
+    # a pixel counts when it is a still edge in most scenes; still backgrounds change between scenes, overlays do not
+    need = max(2, int(math.ceil(len(masks) * 0.6)))
+    total = masks[0]
+    for mask in masks[1:]:
+        total = core.std.Expr([total, mask], 'x y +')
+    steady = core.std.Expr(total, 'x %d >= 1 0 ?' % need)
+    width, height = y.width // 3, y.height // 3
+    for cell in range(9):
+        cx, cy = cell % 3, cell // 3
+        share = _props(core.std.PlaneStats(core.std.CropAbs(steady, width, height, cx * width, cy * height), prop='S'))['SAverage']
+        if cell != 4 and share > OVERLAY_SHARE:
+            region = {'left': cx * width + (int(crop[0]) if crop else 0), 'top': cy * height + (int(crop[1]) if crop else 0),
+                      'width': width, 'height': height, 'cell': cell}
+            findings.append(_finding('staticOverlay', 0.4, [[0, clip.num_frames - 1]], starts[:5], share,
+                                     'still edges in grid cell %d in at least %d of %d moving scenes (%.2f%% of the cell)' %
+                                     (cell, need, len(masks), share * 100), region=region,
+                                     fix={'kind': 'delogo', 'args': {'region': region}}))
+    return _result('staticOverlay', frames=len(masks) * 16, findings=findings)
 
 
 # ---------------------------------------------------------------- q: rainbows and dot crawl
@@ -1448,12 +1458,15 @@ SCRATCH_COLUMNS = 0.0
 
 
 def detect_scratches_dirt(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, samples: int = 60, skip: float = 0.03,
-                          crop: Optional[Sequence[int]] = None, progress: Progress = None) -> Dict[str, Any]:
+                          crop: Optional[Sequence[int]] = None, exclude: Sequence[int] = (),
+                          progress: Progress = None) -> Dict[str, Any]:
     '''Vertical lines that stand out of the column profile (scratches), specks on single frames only (dirt).'''
     if not _has('akarin', 'Expr'):
         return _unavailable('scratchesDirt', 'akarin')
     clip = _prepare(clip)
     picked = _frames(clip, frames, samples, skip)
+    interlaced = len(set(exclude) & set(picked)) >= len(picked) * 0.5
+    picked = _without(picked, exclude)
     y_full = _crop(_raw(clip), crop)
     y = _splice(y_full, picked)
     high = core.std.Expr([y, core.std.BoxBlur(y, hradius=3, vradius=0)], 'x y -')
@@ -1479,7 +1492,8 @@ def detect_scratches_dirt(clip: vs.VideoNode, frames: Optional[Sequence[int]] = 
                                  [n for n, h in zip(picked, scratch_hits) if h], value,
                                  '%.1f columns stand out as vertical lines in %d of %d samples' % (value, sum(scratch_hits), len(picked)),
                                  fix={'kind': 'descratch', 'args': {}}))
-    if sum(dirt_hits) >= max(3, len(picked) * 0.2):
+    # moving fields of combed frames look like specks
+    if not interlaced and sum(dirt_hits) >= max(3, len(picked) * 0.2):
         value = statistics.median(v['DAverage'] for v in measured)
         findings.append(_finding('dirt', min(0.7, 0.2 + sum(dirt_hits) / len(picked)), _runs(picked, dirt_hits, clip.num_frames),
                                  [n for n, h in zip(picked, dirt_hits) if h], value,
@@ -1531,9 +1545,19 @@ def detect_issues(clip: vs.VideoNode, checks: Optional[Sequence[str]] = None, fr
         crop = None if variable or not borders else [borders.get(s, 0) for s in SIDES]
     elif 'd' in keys:
         run('d', 'crop', check_crop, crop=crop, frames=picked)
+    crop = _grid_crop(clip, crop)
     sample_args = {'frames': picked, 'crop': crop}
     scan = None
     combed: List[int] = []
+    if 'h' not in keys and any(k in keys for k in 'cfrj'):
+        # combed frames would pass for aliasing, blocks or specks
+        try:
+            comb = detect_combing(clip, frames=picked, crop=crop, scantype=scantype)
+            combed = comb.get('combedFrames', [])
+            if scantype is None and comb.get('combed', 0) >= 0.5:
+                scantype = 'bff' if int(_props(clip).get('_FieldBased', 2)) == 1 else 'tff'
+        except Exception:
+            combed = []
     for key, name in wanted:
         if key == 'd':
             continue
@@ -1574,7 +1598,7 @@ def detect_issues(clip: vs.VideoNode, checks: Optional[Sequence[str]] = None, fr
         elif key == 'q':
             run(key, name, detect_rainbow_dotcrawl, **sample_args)
         elif key == 'r':
-            run(key, name, detect_scratches_dirt, **sample_args)
+            run(key, name, detect_scratches_dirt, exclude=combed, **sample_args)
     return {'version': VERSION, 'crop': crop, 'samples': len(picked), 'results': results}
 
 
