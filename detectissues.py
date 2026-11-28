@@ -1169,7 +1169,7 @@ def detect_halos(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, sam
         halo_hits.append(bool(h) and h >= HALO_RATIO)
         ring_hits.append(bool(r) and r >= RING_RATIO)
     findings: List[Dict[str, Any]] = []
-    # ringing: no finding until a measure separates it from clean edges (8.6)
+    # ringing: no finding until a measure separates it from clean edges
     for issue, hits, measured, kind in (('halo', halo_hits, halo_values, 'dehalo'),):
         if measured and sum(hits) >= max(2, len(picked) * 0.4):
             value = statistics.median(measured)
@@ -1439,7 +1439,7 @@ def detect_rainbow_dotcrawl(clip: vs.VideoNode, frames: Optional[Sequence[int]] 
         findings.append(_finding('rainbow', min(0.7, level / 10), [[0, clip.num_frames - 1]], picked[:5], level,
                                  'chroma at still luma edges changes by %.1f (8 bit) in %d of %d samples' %
                                  (level, sum(rainbow_hits), len(rainbow)), fix={'kind': 'derainbow', 'args': {}}))
-    # dot crawl: no finding until a measure separates it from clean sources (8.6)
+    # dot crawl: no finding until a measure separates it from clean sources
     dot_hits = [DOTCRAWL_RATIO > 0 and d >= DOTCRAWL_RATIO for d in dots]
     if dots and sum(dot_hits) >= len(dots) * 0.3:
         value = statistics.median(dots)
@@ -1485,7 +1485,7 @@ def detect_scratches_dirt(clip: vs.VideoNode, frames: Optional[Sequence[int]] = 
     scratch_hits = [bool(v) and v['SAverage'] * y.width >= 1 for v in values]
     dirt_hits = [bool(v) and v['DAverage'] > DIRT_SHARE for v in values]
     measured = [v for v in values if v]
-    # scratches: no finding until a measure separates them from clean sources (8.6)
+    # scratches: no finding until a measure separates them from clean sources
     if SCRATCH_COLUMNS > 0 and sum(scratch_hits) >= max(3, len(picked) * 0.3):
         value = statistics.median(v['SAverage'] * y.width for v in measured)
         findings.append(_finding('scratches', min(0.7, 0.2 + value * 0.05), _runs(picked, scratch_hits, clip.num_frames),
