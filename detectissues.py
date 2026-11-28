@@ -982,7 +982,7 @@ def detect_combing(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, s
     if _has('iscombed', 'IsCombed'):
         stats.append((core.iscombed.IsCombed(y8), ['_Combed']))
     values = _collect(len(picked), stats, progress, 'combing')
-    # IsCombed separates progressive and interlaced samples (8.5); the CombMask share only without it
+    # IsCombed separates progressive and interlaced samples; the CombMask share only without it
     combed = [bool(v) and (v['_Combed'] > 0 if '_Combed' in v else v.get('CMAverage', 0.0) > share) for v in values]
     part = sum(combed) / max(1, len(picked))
     findings: List[Dict[str, Any]] = []
