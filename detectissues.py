@@ -1506,6 +1506,32 @@ def detect_scratches_dirt(clip: vs.VideoNode, frames: Optional[Sequence[int]] = 
 
 # ---------------------------------------------------------------- all checks
 
+# checks that only look at single frames: they share one node of the sample frames
+SPATIAL = ('d', 'a', 'g', 'h', 'b', 'c', 'l', 'm')
+
+
+def _sample_clip(clip: vs.VideoNode, picked: Sequence[int]) -> vs.VideoNode:
+    '''The sample frames as one node for all single-frame checks: the core cache then serves the checks after the first one.'''
+    return _splice(clip, picked)
+
+
+def _remap(result: Dict[str, Any], picked: Sequence[int], total: int) -> Dict[str, Any]:
+    '''Frame numbers of a check run on the sample clip back to the source.'''
+    last = len(picked) - 1
+
+    def frame(i: int) -> int:
+        return picked[min(max(int(i), 0), last)]
+
+    for finding in result.get('findings', []):
+        finding['examples'] = [frame(i) for i in finding.get('examples', [])]
+        ranges = []
+        for first, end in finding.get('ranges', []):
+            ranges.append([0, total - 1] if first <= 0 and end >= last else [frame(first), frame(end)])
+        finding['ranges'] = ranges
+    if 'combedFrames' in result:
+        result['combedFrames'] = [frame(i) for i in result['combedFrames']]
+    return result
+
 CHECKS = [('d', 'crop'), ('a', 'dirtyEdges'), ('g', 'levels'), ('e', 'brokenFrames'), ('i', 'cadence'), ('o', 'flicker'),
           ('h', 'combing'), ('f', 'blocking'), ('b', 'banding'), ('c', 'aliasing'), ('l', 'chromaShift'), ('m', 'halos'),
           ('n', 'noise'), ('j', 'blends'), ('k', 'nativeResolution'), ('p', 'staticOverlay'), ('q', 'rainbowDotCrawl'),
@@ -1522,12 +1548,23 @@ def detect_issues(clip: vs.VideoNode, checks: Optional[Sequence[str]] = None, fr
     params = params or {}
     picked = _frames(clip, frames, samples, skip)
     results: List[Dict[str, Any]] = []
+    keys = [key for key, _ in wanted]
+    sampled = _sample_clip(clip, picked) if sum(1 for k in keys if k in SPATIAL) > 1 else None
+    indices = list(range(len(picked)))
 
     def run(key: str, name: str, function: Callable[..., Dict[str, Any]], **kwargs: Any) -> Dict[str, Any]:
         kwargs.update(params.get(key, {}))
         kwargs.update(params.get(name, {}))
+        shared = sampled is not None and key in SPATIAL and kwargs.get('frames') == picked
         try:
-            result = function(clip, progress=progress, **kwargs)
+            if shared:
+                kwargs['frames'] = indices
+                if 'exclude' in kwargs:
+                    position = {n: i for i, n in enumerate(picked)}
+                    kwargs['exclude'] = [position[n] for n in kwargs['exclude'] if n in position]
+                result = _remap(function(sampled, progress=progress, **kwargs), picked, clip.num_frames)
+            else:
+                result = function(clip, progress=progress, **kwargs)
         except Exception as error:
             text = str(error).strip().splitlines()
             result = _result(name, 'failed', text[-1] if text else type(error).__name__)
@@ -1537,9 +1574,13 @@ def detect_issues(clip: vs.VideoNode, checks: Optional[Sequence[str]] = None, fr
             emit(public)
         return result
 
-    keys = [key for key, _ in wanted]
     if crop is None and any(k in keys for k in 'abcfglmnpqr'):
-        crop_result = run('d', 'crop', check_crop, frames=picked) if 'd' in keys else check_crop(clip, frames=picked)
+        if 'd' in keys:
+            crop_result = run('d', 'crop', check_crop, frames=picked)
+        elif sampled is not None:
+            crop_result = check_crop(sampled, frames=indices)
+        else:
+            crop_result = check_crop(clip, frames=picked)
         borders = crop_result.get('borders') or {}
         variable = any(f['issue'] == 'variableBorders' for f in crop_result.get('findings', []))
         crop = None if variable or not borders else [borders.get(s, 0) for s in SIDES]
@@ -1552,7 +1593,10 @@ def detect_issues(clip: vs.VideoNode, checks: Optional[Sequence[str]] = None, fr
     if 'h' not in keys and any(k in keys for k in 'cfrj'):
         # combed frames would pass for aliasing, blocks or specks
         try:
-            comb = detect_combing(clip, frames=picked, crop=crop, scantype=scantype)
+            if sampled is not None:
+                comb = _remap(detect_combing(sampled, frames=indices, crop=crop, scantype=scantype), picked, clip.num_frames)
+            else:
+                comb = detect_combing(clip, frames=picked, crop=crop, scantype=scantype)
             combed = comb.get('combedFrames', [])
             if scantype is None and comb.get('combed', 0) >= 0.5:
                 scantype = 'bff' if int(_props(clip).get('_FieldBased', 2)) == 1 else 'tff'
@@ -1602,6 +1646,34 @@ def detect_issues(clip: vs.VideoNode, checks: Optional[Sequence[str]] = None, fr
     return {'version': VERSION, 'crop': crop, 'samples': len(picked), 'results': results}
 
 
+# ---------------------------------------------------------------- quality guard
+
+def _rgb(clip: vs.VideoNode) -> vs.VideoNode:
+    if clip.format.color_family == vs.RGB:
+        return core.resize.Point(clip, format=vs.RGBS)
+    matrix = int(_props(clip).get('_Matrix', 2))
+    if matrix in (2, 0):
+        matrix = 1 if clip.height > 576 else 6
+    return core.resize.Bicubic(clip, format=vs.RGBS, matrix_in=matrix)
+
+
+def quality_guard(result: vs.VideoNode, original: vs.VideoNode, frames: Sequence[int]) -> Dict[str, Any]:
+    '''SSIMULACRA2 of a filter result against the original on the given frames (100 = identical, below 70 visible losses).'''
+    if not _has('vszip', 'SSIMULACRA2'):
+        return {'status': 'unavailable', 'reason': 'missing plugin: vszip'}
+    if (result.width, result.height) != (original.width, original.height):
+        original = core.resize.Bicubic(original, result.width, result.height)
+    frames = [n for n in frames if 0 <= n < min(result.num_frames, original.num_frames)][:30]
+    if not frames:
+        return {'status': 'skipped', 'reason': 'no frames'}
+    score = core.vszip.SSIMULACRA2(_splice(_rgb(original), frames), _splice(_rgb(result), frames))
+    values = [v['SSIMULACRA2'] for v in _collect(len(frames), [(score, ['SSIMULACRA2'])]) if v]
+    if not values:
+        return {'status': 'failed', 'reason': 'no decodable frame'}
+    return {'status': 'ok', 'ssimulacra2': round(statistics.median(values), 3), 'minimum': round(min(values), 3),
+            'frames': len(values)}
+
+
 # ---------------------------------------------------------------- command line
 
 def _emit(message: Dict[str, Any]) -> None:
@@ -1640,6 +1712,14 @@ def main(argv: List[str]) -> int:
                                scantype=request.get('scantype'), filtered=bool(request.get('filtered', False)),
                                params=request.get('params'), progress=progress,
                                emit=lambda r: _emit({'type': 'check', 'result': r}))
+        if request.get('guard'):
+            original_index = int(request.get('guardOutput', 1))
+            if original_index in outputs:
+                original = getattr(outputs[original_index], 'clip', outputs[original_index])
+                guard_frames = request.get('frames') or sample_frames(node, 30)
+                _emit({'type': 'guard', 'guard': quality_guard(node, original, guard_frames)})
+            else:
+                _emit({'type': 'guard', 'guard': {'status': 'skipped', 'reason': 'the script sets no output %d' % original_index}})
         _emit({'type': 'done', 'crop': result['crop'], 'samples': result['samples'],
                'seconds': round(time.perf_counter() - started, 2)})
         return 0
