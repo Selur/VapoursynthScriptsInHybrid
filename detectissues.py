@@ -20,7 +20,7 @@ import vapoursynth as vs
 
 core = vs.core
 
-VERSION = '1.5'
+VERSION = '1.6'
 PREFIX = 'DETECT '
 PROGRESS_INTERVAL = 0.5
 
@@ -2212,12 +2212,22 @@ def _scaled(frames: Sequence[int], source: int, length: int) -> List[int]:
     return sorted({min(length - 1, int(n) * length // source) for n in frames})
 
 
-def quality_guard(result: vs.VideoNode, original: vs.VideoNode, frames: Sequence[int]) -> Dict[str, Any]:
-    '''SSIMULACRA2 of a filter result against the original on the given frames (100 = identical, below 70 visible losses).'''
+def quality_guard(result: vs.VideoNode, original: vs.VideoNode, frames: Sequence[int],
+                  crop: Optional[Sequence[int]] = None) -> Dict[str, Any]:
+    '''SSIMULACRA2 of a filter result against the original on the given frames (100 = identical, below 70 visible losses).
+
+    crop (left, top, right, bottom): lines left out of the comparison, each side rounded up to an even count - the
+    edge lines a border fix is meant to change. Only where result and original have the same size.
+    '''
     if not _has('vszip', 'SSIMULACRA2'):
         return {'status': 'unavailable', 'reason': 'missing plugin: vszip'}
     if (result.width, result.height) != (original.width, original.height):
         original = core.resize.Bicubic(original, result.width, result.height)
+    elif crop and any(crop):
+        left, top, right, bottom = [int(c) + int(c) % 2 for c in crop]
+        if left + right < result.width and top + bottom < result.height:
+            result = core.std.Crop(result, left, right, top, bottom)
+            original = core.std.Crop(original, left, right, top, bottom)
     frames = [n for n in frames if 0 <= n < result.num_frames][:30]
     if not frames:
         return {'status': 'skipped', 'reason': 'no frames'}
@@ -2446,7 +2456,7 @@ def main(argv: List[str]) -> int:
             if original_index in outputs:
                 original = getattr(outputs[original_index], 'clip', outputs[original_index])
                 guard_frames = frames or sample_frames(node, 30)
-                _emit({'type': 'guard', 'guard': quality_guard(node, original, guard_frames)})
+                _emit({'type': 'guard', 'guard': quality_guard(node, original, guard_frames, request.get('metricsCrop'))})
             else:
                 _emit({'type': 'guard', 'guard': {'status': 'skipped', 'reason': 'the script sets no output %d' % original_index}})
         if request.get('metrics'):
