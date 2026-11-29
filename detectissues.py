@@ -2243,6 +2243,25 @@ def _block_step(result: vs.VideoNode, reference: vs.VideoNode, flat: float, offs
     return steps
 
 
+def common_format(result: vs.VideoNode, reference: vs.VideoNode) -> Tuple[vs.VideoNode, vs.VideoNode]:
+    '''Both clips in the reference's format, as 16 bit unless it is float: a filter that works in another format or range
+    (float for a limited range source, say) would else differ from its input by the conversion alone.'''
+    fmt = reference.format
+    if fmt.sample_type == vs.INTEGER and fmt.bits_per_sample < 16:
+        fmt = core.query_video_format(fmt.color_family, vs.INTEGER, 16, fmt.subsampling_w, fmt.subsampling_h)
+
+    def convert(clip: vs.VideoNode) -> vs.VideoNode:
+        if clip.format.id == fmt.id:
+            return clip
+        arguments: Dict[str, Any] = {}
+        if clip.format.color_family == vs.RGB and fmt.color_family == vs.YUV:
+            matrix = int(_props(reference).get('_Matrix', 2))
+            arguments['matrix'] = matrix if matrix not in (0, 2) else (1 if reference.height > 576 else 6)
+        return core.resize.Bicubic(clip, format=fmt.id, **arguments)
+
+    return convert(result), convert(reference)
+
+
 def tune_metrics(result: vs.VideoNode, reference: vs.VideoNode, frames: Sequence[int],
                  metrics: Optional[Sequence[str]] = None, offset: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
     '''What a filter changed: its result against its input on the given frames, luma only, frame properties only.
@@ -2263,6 +2282,7 @@ def tune_metrics(result: vs.VideoNode, reference: vs.VideoNode, frames: Sequence
     result, reference = _prepare(result), _prepare(reference)
     if (result.width, result.height, result.num_frames) != (reference.width, reference.height, reference.num_frames):
         return {'status': 'skipped', 'reason': 'the filter changes the size or the number of frames'}
+    result, reference = common_format(result, reference)
     frames = [int(n) for n in frames if 0 <= int(n) < result.num_frames]
     if not frames:
         return {'status': 'skipped', 'reason': 'no frames'}
@@ -2364,7 +2384,14 @@ def main(argv: List[str]) -> int:
         frames = request.get('frames')
         if frames:
             frames = _scaled(frames, int(request.get('sourceFrames', 0) or 0), node.num_frames)
-        result = detect_issues(node, checks=request.get('checks'), frames=frames,
+        measured = node
+        reference_index = int(request.get('referenceOutput', 1))
+        if request.get('metrics') and reference_index in outputs:
+            # the checks measure the result in the reference's format too, so that their values compare with those of the reference
+            reference = _prepare(getattr(outputs[reference_index], 'clip', outputs[reference_index]))
+            if (node.width, node.height) == (reference.width, reference.height):
+                measured = common_format(_prepare(node), reference)[0]
+        result = detect_issues(measured, checks=request.get('checks'), frames=frames,
                                samples=int(request.get('samples', 120)), skip=float(request.get('skip', 0.03)),
                                crop=request.get('crop'), seams=request.get('seams') or (),
                                scantype=request.get('scantype'), filtered=bool(request.get('filtered', False)),
@@ -2380,7 +2407,6 @@ def main(argv: List[str]) -> int:
                 _emit({'type': 'guard', 'guard': {'status': 'skipped', 'reason': 'the script sets no output %d' % original_index}})
         if request.get('metrics'):
             wanted = request['metrics'] if isinstance(request['metrics'], list) else None
-            reference_index = int(request.get('referenceOutput', 1))
             if reference_index in outputs:
                 reference = getattr(outputs[reference_index], 'clip', outputs[reference_index])
                 _emit({'type': 'metrics', 'metrics': tune_metrics(node, reference, frames or sample_frames(node, 24), wanted,
