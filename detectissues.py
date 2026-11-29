@@ -20,7 +20,7 @@ import vapoursynth as vs
 
 core = vs.core
 
-VERSION = '1.1'
+VERSION = '1.2'
 PREFIX = 'DETECT '
 PROGRESS_INTERVAL = 0.5
 
@@ -1458,9 +1458,9 @@ def detect_rainbow_dotcrawl(clip: vs.VideoNode, frames: Optional[Sequence[int]] 
         findings.append(_finding('dotCrawl', min(0.7, 0.2 + (value - 1) * 0.2), [[0, clip.num_frames - 1]], picked[:5], value,
                                  'luma checkerboard at chroma edges %.2f x elsewhere in %d of %d samples' %
                                  (value, sum(dot_hits), len(dots)), fix={'kind': 'dedot', 'args': {}}))
-    return _result('rainbowDotCrawl', frames=len(values), findings=findings,
-                   median={'rainbow': round(statistics.median(l for l, _ in rainbow), 3) if rainbow else None,
-                           'dotCrawl': round(statistics.median(dots), 3) if dots else None})
+    median = {'rainbow': round(statistics.median(l for l, _ in rainbow), 3) if rainbow else None,
+              'dotCrawl': round(statistics.median(dots), 3) if dots else None}
+    return _result('rainbowDotCrawl', frames=len(values), findings=findings, median=median, measures=dict(median))
 
 
 # ---------------------------------------------------------------- r: scratches and dirt
@@ -1615,7 +1615,8 @@ def detect_chroma_bleeding(clip: vs.VideoNode, frames: Optional[Sequence[int]] =
         findings.append(_finding('chromaBleeding', min(0.6, value / 2), [[0, clip.num_frames - 1]], picked[:5], value,
                                  'chroma gradient beside luma edges is %.2f of the gradient at them' % value,
                                  fix={'kind': 'chromaSharpen', 'args': {}}))
-    return _result('chromaBleeding', frames=len(ratios), findings=findings, ratio=round(value, 3))
+    return _result('chromaBleeding', frames=len(ratios), findings=findings, ratio=round(value, 3),
+                   measures={'bleedRatio': round(value, 3) if ratios else None})
 
 
 # ---------------------------------------------------------------- u: chroma noise
@@ -1652,7 +1653,8 @@ def estimate_chroma_noise(clip: vs.VideoNode, frames: Optional[Sequence[int]] = 
         findings.append(_finding('chromaNoise', min(0.5, level / 10), [[0, clip.num_frames - 1]], picked[:5], level,
                                  'chroma noise sigma (8 bit) %s' % found, region={'sigma': found},
                                  fix={'kind': 'chromaDenoise', 'args': {'sigma': round(level, 2)}}))
-    return _result('chromaNoise', frames=len(values), findings=findings, sigma=found)
+    return _result('chromaNoise', frames=len(values), findings=findings, sigma=found,
+                   measures={'chromaSigma': level if found else None})
 
 
 # ---------------------------------------------------------------- v: chroma flicker
@@ -2225,7 +2227,8 @@ def quality_guard(result: vs.VideoNode, original: vs.VideoNode, frames: Sequence
 
 TEXTURED_EDGE = 0.08
 FLAT_EDGE = 0.03
-TUNE_METRICS = ('ssimulacra2', 'detail', 'fine', 'flat', 'textured', 'temporal', 'shift', 'blockStep')
+TUNE_METRICS = ('ssimulacra2', 'detail', 'fine', 'flat', 'textured', 'temporal', 'shift', 'blockStep', 'chromaDetail', 'chromaChange')
+CHROMA_EDGE = 0.04
 
 
 def _ratio(values: Sequence[Dict[str, float]], after: str, before: str) -> Optional[float]:
@@ -2285,6 +2288,8 @@ def tune_metrics(result: vs.VideoNode, reference: vs.VideoNode, frames: Sequence
     shift: change of the mean luma (8 bit).
     blockStep: blockStepH, blockStepV and blockOffset - the step at the 8x8 block boundaries above the step inside
         the blocks (8 bit), grid offset from the input (or `offset`); the input against itself gives the value before.
+    chromaDetail: edge strength of the chroma planes behind / before at the input's chroma edges, the lower of U and V.
+    chromaChange: mean change of the chroma planes (8 bit), the higher of U and V. Both only for YUV.
     '''
     wanted = list(metrics) if metrics else list(TUNE_METRICS)
     unknown = [m for m in wanted if m not in TUNE_METRICS]
@@ -2328,6 +2333,12 @@ def tune_metrics(result: vs.VideoNode, reference: vs.VideoNode, frames: Sequence
         stats += _masked(core.std.Expr([before, _splice(previous, frames)], 'x y - abs'), static, 'Tb')
     if 'shift' in wanted:
         stats += [(core.std.PlaneStats(after, prop='Ma'), ['MaAverage']), (core.std.PlaneStats(before, prop='Mb'), ['MbAverage'])]
+    chroma = reference.format.color_family == vs.YUV and ('chromaDetail' in wanted or 'chromaChange' in wanted)
+    for plane, key in ((1, 'u'), (2, 'v')) if chroma else ():
+        c_after, c_before = _splice(_raw(result, plane), frames), _splice(_raw(reference, plane), frames)
+        c_edges = core.std.Expr(core.std.Sobel(core.std.BoxBlur(c_before, hradius=1, vradius=1)), 'x %g > 1 0 ?' % CHROMA_EDGE)
+        stats += _masked(core.std.Sobel(c_after), c_edges, 'Ea' + key) + _masked(core.std.Sobel(c_before), c_edges, 'Eb' + key)
+        stats.append((core.std.PlaneStats(core.std.Expr([c_after, c_before], 'x y - abs'), prop='X' + key), ['X%sAverage' % key]))
     values = [v for v in _collect(len(frames), stats) if v] if stats else []
     if stats and not values:
         return {'status': 'failed', 'reason': 'no decodable frame'}
@@ -2348,6 +2359,11 @@ def tune_metrics(result: vs.VideoNode, reference: vs.VideoNode, frames: Sequence
         found['temporal'] = _ratio(values, 'Ta', 'Tb')
     if 'shift' in wanted:
         found['shift'] = round(statistics.median([abs(v['MaAverage'] - v['MbAverage']) for v in values]) * 255, 3)
+    if chroma and 'chromaDetail' in wanted:
+        kept = [r for r in (_ratio(values, 'Ea' + key, 'Eb' + key) for key in 'uv') if r is not None]
+        found['chromaDetail'] = min(kept) if kept else None
+    if chroma and 'chromaChange' in wanted:
+        found['chromaChange'] = round(max(statistics.median([v['X%sAverage' % key] for v in values]) for key in 'uv') * 255, 3)
     if 'blockStep' in wanted:
         if not _has('akarin', 'Expr'):
             notes.append('blockStep: missing plugin: akarin')
