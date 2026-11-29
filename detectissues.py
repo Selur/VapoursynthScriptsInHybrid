@@ -20,7 +20,7 @@ import vapoursynth as vs
 
 core = vs.core
 
-VERSION = '1.6'
+VERSION = '1.7'
 PREFIX = 'DETECT '
 PROGRESS_INTERVAL = 0.5
 
@@ -2245,7 +2245,7 @@ def quality_guard(result: vs.VideoNode, original: vs.VideoNode, frames: Sequence
 
 TEXTURED_EDGE = 0.08
 FLAT_EDGE = 0.03
-TUNE_METRICS = ('ssimulacra2', 'detail', 'fine', 'flat', 'textured', 'temporal', 'shift', 'blockStep', 'chromaDetail', 'chromaChange')
+TUNE_METRICS = ('ssimulacra2', 'detail', 'fine', 'flat', 'textured', 'temporal', 'shift', 'blockStep', 'chromaDetail', 'chromaChange', 'overshoot')
 CHROMA_EDGE = 0.04
 
 
@@ -2309,6 +2309,8 @@ def tune_metrics(result: vs.VideoNode, reference: vs.VideoNode, frames: Sequence
         the blocks (8 bit), grid offset from the input (or `offset`); the input against itself gives the value before.
     chromaDetail: edge strength of the chroma planes behind / before at the input's chroma edges, the lower of U and V.
     chromaChange: mean change of the chroma planes (8 bit), the higher of U and V. Both only for YUV.
+    overshoot: how far the result leaves the value range of its 5x5 neighbourhood in the input, in textured areas
+        (8 bit) - the halos a sharpener adds.
     crop (left, top, right, bottom): lines left out of the comparison, each side rounded up to an even count - the
         edge lines a border filter is meant to change.
     '''
@@ -2360,6 +2362,10 @@ def tune_metrics(result: vs.VideoNode, reference: vs.VideoNode, frames: Sequence
         stats += _masked(core.std.Expr([before, _splice(previous, frames)], 'x y - abs'), static, 'Tb')
     if 'shift' in wanted:
         stats += [(core.std.PlaneStats(after, prop='Ma'), ['MaAverage']), (core.std.PlaneStats(before, prop='Mb'), ['MbAverage'])]
+    if 'overshoot' in wanted:
+        highest = core.std.Maximum(core.std.Maximum(before))
+        lowest = core.std.Minimum(core.std.Minimum(before))
+        stats += _masked(core.std.Expr([after, highest, lowest], 'x y - 0 max z x - 0 max +'), textured, 'Oa')
     chroma = reference.format.color_family == vs.YUV and ('chromaDetail' in wanted or 'chromaChange' in wanted)
     for plane, key in ((1, 'u'), (2, 'v')) if chroma else ():
         c_after, c_before = _splice(_raw(result, plane), frames), _splice(_raw(reference, plane), frames)
@@ -2384,6 +2390,8 @@ def tune_metrics(result: vs.VideoNode, reference: vs.VideoNode, frames: Sequence
         found['textured'] = changed('Ct')
     if 'temporal' in wanted:
         found['temporal'] = _ratio(values, 'Ta', 'Tb')
+    if 'overshoot' in wanted:
+        found['overshoot'] = changed('Oa')
     if 'shift' in wanted:
         found['shift'] = round(statistics.median([abs(v['MaAverage'] - v['MbAverage']) for v in values]) * 255, 3)
     if chroma and 'chromaDetail' in wanted:
