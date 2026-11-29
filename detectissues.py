@@ -2182,16 +2182,25 @@ def _rgb(clip: vs.VideoNode) -> vs.VideoNode:
     return core.resize.Bicubic(clip, format=vs.RGBS, matrix_in=matrix)
 
 
+def _scaled(frames: Sequence[int], source: int, length: int) -> List[int]:
+    '''Frame numbers of a clip with 'source' frames on one with 'length' frames (a job that bobs or decimates).'''
+    if source <= 0 or length <= 0 or source == length:
+        return [int(n) for n in frames]
+    return sorted({min(length - 1, int(n) * length // source) for n in frames})
+
+
 def quality_guard(result: vs.VideoNode, original: vs.VideoNode, frames: Sequence[int]) -> Dict[str, Any]:
     '''SSIMULACRA2 of a filter result against the original on the given frames (100 = identical, below 70 visible losses).'''
     if not _has('vszip', 'SSIMULACRA2'):
         return {'status': 'unavailable', 'reason': 'missing plugin: vszip'}
     if (result.width, result.height) != (original.width, original.height):
         original = core.resize.Bicubic(original, result.width, result.height)
-    frames = [n for n in frames if 0 <= n < min(result.num_frames, original.num_frames)][:30]
+    frames = [n for n in frames if 0 <= n < result.num_frames][:30]
     if not frames:
         return {'status': 'skipped', 'reason': 'no frames'}
-    score = core.vszip.SSIMULACRA2(_splice(_rgb(original), frames), _splice(_rgb(result), frames))
+    # a result of another length (bob, decimation) is compared with the original frame at the same time
+    originals = [min(original.num_frames - 1, n * original.num_frames // result.num_frames) for n in frames]
+    score = core.vszip.SSIMULACRA2(_splice(_rgb(original), originals), _splice(_rgb(result), frames))
     values = [v['SSIMULACRA2'] for v in _collect(len(frames), [(score, ['SSIMULACRA2'])]) if v]
     if not values:
         return {'status': 'failed', 'reason': 'no decodable frame'}
@@ -2231,7 +2240,10 @@ def main(argv: List[str]) -> int:
                 last[0] = now
                 _emit({'type': 'progress', 'phase': phase, 'done': done, 'total': total})
 
-        result = detect_issues(node, checks=request.get('checks'), frames=request.get('frames'),
+        frames = request.get('frames')
+        if frames:
+            frames = _scaled(frames, int(request.get('sourceFrames', 0) or 0), node.num_frames)
+        result = detect_issues(node, checks=request.get('checks'), frames=frames,
                                samples=int(request.get('samples', 120)), skip=float(request.get('skip', 0.03)),
                                crop=request.get('crop'), seams=request.get('seams') or (),
                                scantype=request.get('scantype'), filtered=bool(request.get('filtered', False)),
@@ -2241,7 +2253,7 @@ def main(argv: List[str]) -> int:
             original_index = int(request.get('guardOutput', 1))
             if original_index in outputs:
                 original = getattr(outputs[original_index], 'clip', outputs[original_index])
-                guard_frames = request.get('frames') or sample_frames(node, 30)
+                guard_frames = frames or sample_frames(node, 30)
                 _emit({'type': 'guard', 'guard': quality_guard(node, original, guard_frames)})
             else:
                 _emit({'type': 'guard', 'guard': {'status': 'skipped', 'reason': 'the script sets no output %d' % original_index}})
