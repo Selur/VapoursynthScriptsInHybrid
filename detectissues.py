@@ -20,7 +20,7 @@ import vapoursynth as vs
 
 core = vs.core
 
-VERSION = '1.2'
+VERSION = '1.3'
 PREFIX = 'DETECT '
 PROGRESS_INTERVAL = 0.5
 
@@ -995,7 +995,7 @@ def detect_combing(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, s
                                  '%d of %d samples are combed' % (sum(combed), len(picked)),
                                  fix={'kind': 'deinterlace' if not filtered else 'deinterlaceStronger', 'args': {}}))
     return _result('combing', frames=len(picked), findings=findings, combed=round(part, 3),
-                   combedFrames=[n for n, c in zip(picked, combed) if c])
+                   combedFrames=[n for n, c in zip(picked, combed) if c], measures={'combedShare': round(part, 3)})
 
 
 # ---------------------------------------------------------------- shared masks
@@ -1513,7 +1513,9 @@ def detect_scratches_dirt(clip: vs.VideoNode, frames: Optional[Sequence[int]] = 
                                  fix={'kind': 'despot', 'args': {}}))
     return _result('scratchesDirt', frames=len(measured), findings=findings,
                    median={'columns': round(statistics.median(v['SAverage'] * y.width for v in measured), 3) if measured else None,
-                           'specks': round(statistics.median(v['DAverage'] for v in measured), 7) if measured else None})
+                           'specks': round(statistics.median(v['DAverage'] for v in measured), 7) if measured else None},
+                   measures={'dirtSpecks': round(statistics.mean(v['DAverage'] for v in measured) * 1e4, 4) if measured else None,
+                             'scratchColumns': round(statistics.mean(v['SAverage'] * y.width for v in measured), 3) if measured else None})
 
 
 # ---------------------------------------------------------------- s: horizontal luma lines
@@ -1578,7 +1580,8 @@ def detect_luma_lines(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None
                                  'single rows stand out by %.1f (8 bit) over the whole width in %d of %d samples, about %.0f rows each'
                                  % (value, len(strength), len(measured), statistics.median(counts)),
                                  region={'rows': round(statistics.median(counts), 1)}, fix={'kind': 'lineDeflicker', 'args': {}}))
-    return _result('lumaLines', frames=len(measured), findings=findings, share=round(share, 3))
+    return _result('lumaLines', frames=len(measured), findings=findings, share=round(share, 3),
+                   measures={'lineStrength': round(sum(strength) / len(measured), 3) if measured else None})
 
 
 # ---------------------------------------------------------------- t: chroma bleeding
@@ -1889,7 +1892,8 @@ def detect_vertical_lines(clip: vs.VideoNode, frames: Optional[Sequence[int]] = 
                                  'single columns or bands stand out by %.1f (8 bit) over the whole height in %d of %d samples, about %.0f columns'
                                  % (value, len(strength), len(measured), statistics.median(counts)),
                                  region={'columns': round(statistics.median(counts), 1)}, fix={'kind': 'descratch', 'args': {}}))
-    return _result('verticalLines', frames=len(measured), findings=findings, share=round(part, 3))
+    return _result('verticalLines', frames=len(measured), findings=findings, share=round(part, 3),
+                   measures={'columnStrength': round(sum(strength) / len(measured), 3) if measured else None})
 
 
 # ---------------------------------------------------------------- comets: tape dropouts
@@ -1924,7 +1928,9 @@ def detect_comets(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, sa
         findings.append(_finding('comets', min(0.6, 0.2 + len(hit_frames) / len(picked)), _merge(hit_frames, 1), hit_frames, len(hit_frames),
                                  'short bright streaks in single frames in %d of %d samples' % (len(hit_frames), len(picked)),
                                  fix={'kind': 'despot', 'args': {}}))
-    return _result('comets', frames=len([v for v in values if v]), findings=findings, hits=len(hit_frames))
+    seen = [v['EcAverage'] * area for v in values if v]
+    return _result('comets', frames=len(seen), findings=findings, hits=len(hit_frames),
+                   measures={'cometPixels': round(statistics.mean(seen), 3) if seen else None})
 
 
 # ---------------------------------------------------------------- colour cast
