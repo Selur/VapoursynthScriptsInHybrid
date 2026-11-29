@@ -20,7 +20,7 @@ import vapoursynth as vs
 
 core = vs.core
 
-VERSION = '1.3'
+VERSION = '1.4'
 PREFIX = 'DETECT '
 PROGRESS_INTERVAL = 0.5
 
@@ -456,7 +456,8 @@ def detect_dirty_edges(clip: vs.VideoNode, frames: Optional[Sequence[int]] = Non
                                      (side, width, plane, 'darker' if offset < 0 else 'brighter', round(persistence * 100)),
                                      region={'side': side, 'width': width, 'plane': plane},
                                      fix={'kind': kind, 'args': args}))
-    return _result('dirtyEdges', frames=len(picked), findings=findings, crop=list(crop))
+    worst = max((abs(f['value']) for f in findings), default=0.0)
+    return _result('dirtyEdges', frames=len(picked), findings=findings, crop=list(crop), measures={'edgeOffset': round(worst * 255, 3)})
 
 
 # ---------------------------------------------------------------- g: levels
@@ -2283,7 +2284,8 @@ def common_format(result: vs.VideoNode, reference: vs.VideoNode) -> Tuple[vs.Vid
 
 
 def tune_metrics(result: vs.VideoNode, reference: vs.VideoNode, frames: Sequence[int],
-                 metrics: Optional[Sequence[str]] = None, offset: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
+                 metrics: Optional[Sequence[str]] = None, offset: Optional[Dict[str, int]] = None,
+                 crop: Optional[Sequence[int]] = None) -> Dict[str, Any]:
     '''What a filter changed: its result against its input on the given frames, luma only, frame properties only.
 
     ssimulacra2 (and ssimulacra2Minimum): overall similarity, 100 = identical.
@@ -2296,6 +2298,8 @@ def tune_metrics(result: vs.VideoNode, reference: vs.VideoNode, frames: Sequence
         the blocks (8 bit), grid offset from the input (or `offset`); the input against itself gives the value before.
     chromaDetail: edge strength of the chroma planes behind / before at the input's chroma edges, the lower of U and V.
     chromaChange: mean change of the chroma planes (8 bit), the higher of U and V. Both only for YUV.
+    crop (left, top, right, bottom): lines left out of the comparison, each side rounded up to an even count - the
+        edge lines a border filter is meant to change.
     '''
     wanted = list(metrics) if metrics else list(TUNE_METRICS)
     unknown = [m for m in wanted if m not in TUNE_METRICS]
@@ -2305,6 +2309,12 @@ def tune_metrics(result: vs.VideoNode, reference: vs.VideoNode, frames: Sequence
     if (result.width, result.height, result.num_frames) != (reference.width, reference.height, reference.num_frames):
         return {'status': 'skipped', 'reason': 'the filter changes the size or the number of frames'}
     result, reference = common_format(result, reference)
+    if crop and any(crop):
+        left, top, right, bottom = [int(c) + int(c) % 2 for c in crop]
+        if left + right >= result.width or top + bottom >= result.height:
+            return {'status': 'skipped', 'reason': 'the crop leaves no picture'}
+        result = core.std.Crop(result, left, right, top, bottom)
+        reference = core.std.Crop(reference, left, right, top, bottom)
     frames = [int(n) for n in frames if 0 <= int(n) < result.num_frames]
     if not frames:
         return {'status': 'skipped', 'reason': 'no frames'}
@@ -2443,7 +2453,7 @@ def main(argv: List[str]) -> int:
             if reference_index in outputs:
                 reference = getattr(outputs[reference_index], 'clip', outputs[reference_index])
                 _emit({'type': 'metrics', 'metrics': tune_metrics(node, reference, frames or sample_frames(node, 24), wanted,
-                                                                    request.get('blockOffset'))})
+                                                                    request.get('blockOffset'), request.get('metricsCrop'))})
             else:
                 _emit({'type': 'metrics', 'metrics': {'status': 'skipped', 'reason': 'the script sets no output %d' % reference_index}})
         _emit({'type': 'done', 'crop': result['crop'], 'samples': result['samples'],
