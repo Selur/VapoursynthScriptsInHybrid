@@ -897,8 +897,9 @@ def scan_blocking(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, sa
             findings.append(_finding('fineDetailOrNoise', 0.15, _runs(picked, [t >= 2 for t in frame_tiers], clip.num_frames),
                                      loud, len(loud) / len(picked),
                                      'strong thin structures without a block grid in %d of %d samples' % (len(loud), len(picked))))
-    return _result('blocking', frames=len(picked), findings=findings, offset=offsets,
-                   median=round(statistics.median(measured), 3) if measured else None)
+    median = round(statistics.median(measured), 3) if measured else None
+    return _result('blocking', frames=len(picked), findings=findings, offset=offsets, median=median,
+                   measures={'blockRatio': median})
 
 
 # ---------------------------------------------------------------- b: banding
@@ -954,8 +955,8 @@ def detect_banding(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, s
             finding['calibrated'] = False
         findings.append(finding)
     sampled = [scores[n] for n in picked if n in scores]
-    return _result('banding', frames=len(picked), findings=findings, hdr=hdr,
-                   median=round(statistics.median(sampled), 3) if sampled else None)
+    median = round(statistics.median(sampled), 3) if sampled else None
+    return _result('banding', frames=len(picked), findings=findings, hdr=hdr, median=median, measures={'cambi': median})
 
 
 # ---------------------------------------------------------------- h: combing
@@ -1225,7 +1226,8 @@ def estimate_noise(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, s
         findings.append(_finding('noise', min(0.6, level / 12), [[0, clip.num_frames - 1]], picked[:5], level,
                                  'noise sigma (8 bit) per band %s' % found, region={'sigma': found},
                                  fix={'kind': 'denoise', 'args': {'sigma': round(level, 2)}}))
-    return _result('noise', frames=len(values), findings=findings, sigma=found)
+    return _result('noise', frames=len(values), findings=findings, sigma=found,
+                   measures={'noiseSigma': level if spatial else None, 'noiseTemporal': found.get('temporal')})
 
 
 # ---------------------------------------------------------------- j: blended frames
@@ -2208,6 +2210,125 @@ def quality_guard(result: vs.VideoNode, original: vs.VideoNode, frames: Sequence
             'frames': len(values)}
 
 
+# ---------------------------------------------------------------- comparison measures
+
+TEXTURED_EDGE = 0.08
+FLAT_EDGE = 0.03
+TUNE_METRICS = ('ssimulacra2', 'detail', 'fine', 'flat', 'textured', 'temporal', 'shift', 'blockStep')
+
+
+def _ratio(values: Sequence[Dict[str, float]], after: str, before: str) -> Optional[float]:
+    pairs = [(_mean(v, after), _mean(v, before)) for v in values]
+    got = [a / b for a, b in pairs if a is not None and b]
+    return round(statistics.median(got), 4) if got else None
+
+
+def _block_step(result: vs.VideoNode, reference: vs.VideoNode, flat: float, offsets: Dict[str, int]) -> Dict[str, Optional[float]]:
+    '''Step at the block boundaries above the step inside the blocks (8 bit), where the reference is flat on both sides.'''
+    steps: Dict[str, Optional[float]] = {}
+    for direction, name in (('h', 'blockStepH'), ('v', 'blockStepV')):
+        pos, nb, back, ahead, ynb = (('X', 'x[1,0]', 'y[-1,0]', 'y[2,0]', 'y[1,0]') if direction == 'h'
+                                     else ('Y', 'x[0,1]', 'y[0,-1]', 'y[0,2]', 'y[0,1]'))
+        sides = 'y %s - abs %g < %s %s - abs %g < and' % (back, flat, ahead, ynb, flat)
+        stats: List[Tuple[vs.VideoNode, List[str]]] = []
+        for key, slot in (('b', 7), ('i', 3)):
+            where = '%s 8 + %d - 8 %% %d =' % (pos, int(offsets.get(direction, 0)), slot)
+            value = core.akarin.Expr([result, reference], '%s %s %s x - abs 0 ? 0 ?' % (where, sides, nb))
+            count = core.akarin.Expr([result, reference], '%s %s 1 0 ? 0 ?' % (where, sides))
+            stats.append((core.std.PlaneStats(value, prop='S' + key), ['S%sAverage' % key]))
+            stats.append((core.std.PlaneStats(count, prop='C' + key), ['C%sAverage' % key]))
+        got = [(v['SbAverage'] / v['CbAverage'] - v['SiAverage'] / v['CiAverage']) * 255
+               for v in _collect(result.num_frames, stats) if v and v['CbAverage'] > 1e-4 and v['CiAverage'] > 1e-4]
+        steps[name] = round(statistics.median(got), 3) if got else None
+    return steps
+
+
+def tune_metrics(result: vs.VideoNode, reference: vs.VideoNode, frames: Sequence[int],
+                 metrics: Optional[Sequence[str]] = None, offset: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
+    '''What a filter changed: its result against its input on the given frames, luma only, frame properties only.
+
+    ssimulacra2 (and ssimulacra2Minimum): overall similarity, 100 = identical.
+    detail: edge strength behind / before the filter in textured areas (edges of the smoothed input), 1 = kept.
+    fine: fine structure behind / before in textured areas; above 1 means grain was added.
+    flat, textured: mean change in flat and in textured areas (8 bit).
+    temporal: frame to frame difference behind / before in static areas; below 1 = calmer, above 1 = dynamic grain.
+    shift: change of the mean luma (8 bit).
+    blockStep: blockStepH, blockStepV and blockOffset - the step at the 8x8 block boundaries above the step inside
+        the blocks (8 bit), grid offset from the input (or `offset`); the input against itself gives the value before.
+    '''
+    wanted = list(metrics) if metrics else list(TUNE_METRICS)
+    unknown = [m for m in wanted if m not in TUNE_METRICS]
+    if unknown:
+        return {'status': 'failed', 'reason': 'unknown metric: ' + ', '.join(unknown)}
+    result, reference = _prepare(result), _prepare(reference)
+    if (result.width, result.height, result.num_frames) != (reference.width, reference.height, reference.num_frames):
+        return {'status': 'skipped', 'reason': 'the filter changes the size or the number of frames'}
+    frames = [int(n) for n in frames if 0 <= int(n) < result.num_frames]
+    if not frames:
+        return {'status': 'skipped', 'reason': 'no frames'}
+    found: Dict[str, Any] = {'status': 'ok', 'frames': len(frames)}
+    notes: List[str] = []
+    if 'ssimulacra2' in wanted:
+        guard = quality_guard(result, reference, frames)
+        if guard.get('status') == 'ok':
+            found['ssimulacra2'], found['ssimulacra2Minimum'] = guard['ssimulacra2'], guard['minimum']
+        else:
+            notes.append('ssimulacra2: ' + guard.get('reason', guard.get('status', '')))
+    after_full, before_full = _raw(result), _raw(reference)
+    after, before = _splice(after_full, frames), _splice(before_full, frames)
+    smooth = core.std.Sobel(core.std.BoxBlur(before, hradius=1, vradius=1))
+    textured = core.std.Expr(smooth, 'x %g > 1 0 ?' % TEXTURED_EDGE)
+    flat = core.std.Expr(smooth, 'x %g < 1 0 ?' % FLAT_EDGE)
+    stats: List[Tuple[vs.VideoNode, List[str]]] = []
+    if 'detail' in wanted:
+        stats += _masked(core.std.Sobel(after), textured, 'Da') + _masked(core.std.Sobel(before), textured, 'Db')
+    if 'fine' in wanted:
+        for clip, key in ((after, 'Fa'), (before, 'Fb')):
+            stats += _masked(core.std.Expr([clip, core.std.BoxBlur(clip, hradius=1, vradius=1)], 'x y - abs'), textured, key)
+    if 'flat' in wanted or 'textured' in wanted:
+        change = core.std.Expr([after, before], 'x y - abs')
+        stats += _masked(change, flat, 'Cf') + _masked(change, textured, 'Ct')
+    if 'temporal' in wanted:
+        previous = _prev(before_full)
+        static = core.std.Expr([core.std.BoxBlur(before_full, hradius=2, vradius=2), core.std.BoxBlur(previous, hradius=2, vradius=2)],
+                               'x y - abs %g < 1 0 ?' % _unit(1.5, reference))
+        static = _splice(static, frames)
+        stats += _masked(core.std.Expr([after, _splice(_prev(after_full), frames)], 'x y - abs'), static, 'Ta')
+        stats += _masked(core.std.Expr([before, _splice(previous, frames)], 'x y - abs'), static, 'Tb')
+    if 'shift' in wanted:
+        stats += [(core.std.PlaneStats(after, prop='Ma'), ['MaAverage']), (core.std.PlaneStats(before, prop='Mb'), ['MbAverage'])]
+    values = [v for v in _collect(len(frames), stats) if v] if stats else []
+    if stats and not values:
+        return {'status': 'failed', 'reason': 'no decodable frame'}
+
+    def changed(key: str) -> Optional[float]:
+        got = [m for m in (_mean(v, key) for v in values) if m is not None]
+        return round(statistics.median(got) * 255, 3) if got else None
+
+    if 'detail' in wanted:
+        found['detail'] = _ratio(values, 'Da', 'Db')
+    if 'fine' in wanted:
+        found['fine'] = _ratio(values, 'Fa', 'Fb')
+    if 'flat' in wanted:
+        found['flat'] = changed('Cf')
+    if 'textured' in wanted:
+        found['textured'] = changed('Ct')
+    if 'temporal' in wanted:
+        found['temporal'] = _ratio(values, 'Ta', 'Tb')
+    if 'shift' in wanted:
+        found['shift'] = round(statistics.median([abs(v['MaAverage'] - v['MbAverage']) for v in values]) * 255, 3)
+    if 'blockStep' in wanted:
+        if not _has('akarin', 'Expr'):
+            notes.append('blockStep: missing plugin: akarin')
+        else:
+            offsets = dict(offset) if offset else scan_blocking(reference, frames=frames).get('offset') or {'h': 0, 'v': 0}
+            found.update(_block_step(after, before, _unit(3, reference), offsets))
+            found['blockOffset'] = offsets
+    if notes:
+        found['notes'] = notes
+    return found
+
+
 # ---------------------------------------------------------------- command line
 
 def _emit(message: Dict[str, Any]) -> None:
@@ -2257,6 +2378,15 @@ def main(argv: List[str]) -> int:
                 _emit({'type': 'guard', 'guard': quality_guard(node, original, guard_frames)})
             else:
                 _emit({'type': 'guard', 'guard': {'status': 'skipped', 'reason': 'the script sets no output %d' % original_index}})
+        if request.get('metrics'):
+            wanted = request['metrics'] if isinstance(request['metrics'], list) else None
+            reference_index = int(request.get('referenceOutput', 1))
+            if reference_index in outputs:
+                reference = getattr(outputs[reference_index], 'clip', outputs[reference_index])
+                _emit({'type': 'metrics', 'metrics': tune_metrics(node, reference, frames or sample_frames(node, 24), wanted,
+                                                                    request.get('blockOffset'))})
+            else:
+                _emit({'type': 'metrics', 'metrics': {'status': 'skipped', 'reason': 'the script sets no output %d' % reference_index}})
         _emit({'type': 'done', 'crop': result['crop'], 'samples': result['samples'],
                'seconds': round(time.perf_counter() - started, 2)})
         return 0
