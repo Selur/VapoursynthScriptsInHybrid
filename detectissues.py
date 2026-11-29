@@ -1388,7 +1388,7 @@ def detect_static_overlay(clip: vs.VideoNode, frames: Optional[Sequence[int]] = 
 # ---------------------------------------------------------------- q: rainbows and dot crawl
 
 RAINBOW_LEVEL = 1.8
-DOTCRAWL_RATIO = 0.0
+DOTCRAWL_RATIO = 6.0
 
 
 def detect_rainbow_dotcrawl(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, samples: int = 40, skip: float = 0.03,
@@ -1439,7 +1439,7 @@ def detect_rainbow_dotcrawl(clip: vs.VideoNode, frames: Optional[Sequence[int]] 
         findings.append(_finding('rainbow', min(0.7, level / 10), [[0, clip.num_frames - 1]], picked[:5], level,
                                  'chroma at still luma edges changes by %.1f (8 bit) in %d of %d samples' %
                                  (level, sum(rainbow_hits), len(rainbow)), fix={'kind': 'derainbow', 'args': {}}))
-    # dot crawl: no finding until a measure separates it from clean sources
+    # dot crawl: only strong checkerboards separate from clean sources (clean SD reaches 4.3)
     dot_hits = [DOTCRAWL_RATIO > 0 and d >= DOTCRAWL_RATIO for d in dots]
     if dots and sum(dot_hits) >= len(dots) * 0.3:
         value = statistics.median(dots)
@@ -1504,10 +1504,511 @@ def detect_scratches_dirt(clip: vs.VideoNode, frames: Optional[Sequence[int]] = 
                            'specks': round(statistics.median(v['DAverage'] for v in measured), 7) if measured else None})
 
 
+# ---------------------------------------------------------------- s: horizontal luma lines
+
+LINE_DEVIATION = 2.0
+LINE_PERSISTENCE = 0.3
+LINE_ROWS = 0.04
+
+
+def _shifted(clip: vs.VideoNode, rows: int) -> vs.VideoNode:
+    '''The clip moved down (rows > 0) or up by whole rows, the edge row repeated.'''
+    if rows > 0:
+        edge = core.std.Crop(clip, bottom=clip.height - 1)
+        return core.std.StackVertical([edge] * rows + [core.std.Crop(clip, bottom=rows)])
+    edge = core.std.Crop(clip, top=clip.height - 1)
+    return core.std.StackVertical([core.std.Crop(clip, top=-rows)] + [edge] * (-rows))
+
+
+def _row_line(columns: vs.VideoNode, distance: int) -> vs.VideoNode:
+    '''Per strip the signed amount by which a row stands out from both rows at the distance; 0 at step edges.'''
+    above, below = _shifted(columns, distance), _shifted(columns, -distance)
+    return core.std.Expr([columns, above, below], 'x y - x z - * 0 > x y - abs x z - abs min x y - 0 > 1 -1 ? * 0 ?')
+
+
+def detect_luma_lines(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, samples: int = 120, skip: float = 0.03,
+                      crop: Optional[Sequence[int]] = None, exclude: Sequence[int] = (), deviation: float = LINE_DEVIATION,
+                      progress: Progress = None) -> Dict[str, Any]:
+    '''Single rows (one or two lines thick) that stand out from their neighbours over the whole width.'''
+    clip = _prepare(clip)
+    picked = _without(_frames(clip, frames, samples, skip), exclude)
+    y = _splice(_crop(_raw(clip), crop), picked)
+    columns = core.resize.Bilinear(y, width=4, height=y.height)
+    strips = []
+    for distance in (1, 2):
+        line = _row_line(columns, distance)
+        strips.append([core.std.Crop(line, left=i, right=3 - i) for i in range(4)])
+    # a line row: all four strips stand out the same way; the weaker of the two thicknesses that hold counts
+    whole = [core.std.Expr(parts, 'x y * 0 > y z * 0 > and z a * 0 > and x abs y abs min z abs min a abs min 0 ?') for parts in strips]
+    line = core.std.Crop(core.std.Expr(whole, 'x y max'), top=3, bottom=3)
+    hit = core.std.Expr(line, 'x %g > 1 0 ?' % _unit(deviation, clip))
+    stats = [(core.std.PlaneStats(line, prop='LL'), ['LLMax']), (core.std.PlaneStats(hit, prop='LH'), ['LHAverage'])]
+    values = _collect(len(picked), stats, progress, 'lumaLines')
+    rows = line.height
+    hits: List[bool] = []
+    strength: List[float] = []
+    counts: List[float] = []
+    for v in values:
+        count = v['LHAverage'] * rows if v else 0.0
+        # many rows are texture or combing, not lines
+        good = bool(v) and 0.5 <= count <= max(3.0, LINE_ROWS * rows)
+        hits.append(good)
+        if good:
+            strength.append(v['LLMax'] / max(_unit(1, clip), 1e-9))
+            counts.append(count)
+    findings: List[Dict[str, Any]] = []
+    measured = [v for v in values if v]
+    share = len(strength) / len(measured) if measured else 0.0
+    if share >= LINE_PERSISTENCE and strength:
+        value = statistics.median(strength)
+        findings.append(_finding('lumaLines', min(0.7, 0.2 + share * 0.5), _runs(picked, hits, clip.num_frames),
+                                 [n for n, h in zip(picked, hits) if h], value,
+                                 'single rows stand out by %.1f (8 bit) over the whole width in %d of %d samples, about %.0f rows each'
+                                 % (value, len(strength), len(measured), statistics.median(counts)),
+                                 region={'rows': round(statistics.median(counts), 1)}, fix={'kind': 'lineDeflicker', 'args': {}}))
+    return _result('lumaLines', frames=len(measured), findings=findings, share=round(share, 3))
+
+
+# ---------------------------------------------------------------- t: chroma bleeding
+
+BLEED_RATIO = 0.75
+
+
+def detect_chroma_bleeding(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, samples: int = 40, skip: float = 0.03,
+                           crop: Optional[Sequence[int]] = None, ratio: float = BLEED_RATIO, progress: Progress = None) -> Dict[str, Any]:
+    '''Chroma transitions wider than the luma edges they belong to: chroma gradient beside the luma edges against at them.'''
+    clip = _prepare(clip)
+    if clip.format.color_family != vs.YUV or clip.format.subsampling_w > 1:
+        return _result('chromaBleeding', 'skipped', 'no chroma planes at least half the luma width')
+    picked = _frames(clip, frames, samples, skip)
+    u = _splice(_crop(_raw(clip, 1), _plane_crop(clip, 1, crop)), picked)
+    v = _splice(_crop(_raw(clip, 2), _plane_crop(clip, 2, crop)), picked)
+    y = core.resize.Bilinear(_splice(_crop(_raw(clip), crop), picked), u.width, u.height)
+    edges = _edges(y, 0.08)
+    near = edges
+    for _ in range(4):
+        near = core.std.Maximum(near, coordinates=[0, 0, 0, 1, 1, 0, 0, 0])
+    band = core.std.Expr([near, edges], 'x y -')
+    gradient = core.std.Expr([core.std.Sobel(u), core.std.Sobel(v)], 'x y +')
+    stats = _masked(gradient, edges, 'Ce') + _masked(gradient, band, 'Cb')
+    values = [v for v in _collect(len(picked), stats, progress, 'chromaBleeding') if v]
+    ratios: List[float] = []
+    for row in values:
+        at, beside = _mean(row, 'Ce'), _mean(row, 'Cb')
+        if at is not None and beside is not None and at > _unit(4, clip):
+            ratios.append(beside / at)
+    findings: List[Dict[str, Any]] = []
+    value = statistics.median(ratios) if ratios else 0.0
+    if len(ratios) >= max(3, len(values) // 3) and value >= ratio:
+        findings.append(_finding('chromaBleeding', min(0.6, value / 2), [[0, clip.num_frames - 1]], picked[:5], value,
+                                 'chroma gradient beside luma edges is %.2f of the gradient at them' % value,
+                                 fix={'kind': 'chromaSharpen', 'args': {}}))
+    return _result('chromaBleeding', frames=len(ratios), findings=findings, ratio=round(value, 3))
+
+
+# ---------------------------------------------------------------- u: chroma noise
+
+CHROMA_NOISE_SIGMA = 2.0
+
+
+def estimate_chroma_noise(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, samples: int = 40, skip: float = 0.03,
+                          crop: Optional[Sequence[int]] = None, sigma: float = CHROMA_NOISE_SIGMA,
+                          progress: Progress = None) -> Dict[str, Any]:
+    '''Noise of the chroma planes in areas that are flat in luma and chroma.'''
+    clip = _prepare(clip)
+    if clip.format.color_family != vs.YUV:
+        return _result('chromaNoise', 'skipped', 'no chroma planes')
+    picked = _frames(clip, frames, samples, skip)
+    planes = [_splice(_crop(_raw(clip, p), _plane_crop(clip, p, crop)), picked) for p in (1, 2)]
+    y = core.resize.Bilinear(_splice(_crop(_raw(clip), crop), picked), planes[0].width, planes[0].height)
+    flat = core.std.Expr(core.std.Sobel(core.std.BoxBlur(y, hradius=1, vradius=1)), 'x 0.03 < 1 0 ?')
+    stats: List[Tuple[vs.VideoNode, List[str]]] = []
+    for key, plane in zip(('Hu', 'Hv'), planes):
+        smoothed = core.zsmooth.RemoveGrain(plane, mode=20) if _has('zsmooth', 'RemoveGrain') else core.std.BoxBlur(plane, hradius=1, vradius=1)
+        quiet = core.std.Expr([flat, core.std.Sobel(core.std.BoxBlur(plane, hradius=1, vradius=1))], 'x y 0.03 < 1 0 ? *')
+        stats.extend(_masked(core.std.Expr([plane, smoothed], 'x y - abs'), quiet, key))
+    values = [v for v in _collect(len(picked), stats, progress, 'chromaNoise') if v]
+    scale = 255.0 * 1.25
+    found: Dict[str, float] = {}
+    for key, name in (('Hu', 'u'), ('Hv', 'v')):
+        measured = [m for m in (_mean(v, key) for v in values) if m is not None]
+        if measured:
+            found[name] = round(statistics.median(measured) * scale, 3)
+    level = max(found.values()) if found else 0.0
+    findings: List[Dict[str, Any]] = []
+    if level >= sigma:
+        findings.append(_finding('chromaNoise', min(0.5, level / 10), [[0, clip.num_frames - 1]], picked[:5], level,
+                                 'chroma noise sigma (8 bit) %s' % found, region={'sigma': found},
+                                 fix={'kind': 'chromaDenoise', 'args': {'sigma': round(level, 2)}}))
+    return _result('chromaNoise', frames=len(values), findings=findings, sigma=found)
+
+
+# ---------------------------------------------------------------- v: chroma flicker
+
+CHROMA_FLICKER_AMPLITUDE = 0.6
+CHROMA_FLICKER_WINDOWS = 6
+
+
+def detect_chroma_flicker(clip: vs.VideoNode, skip: float = 0.03, crop: Optional[Sequence[int]] = None,
+                          amplitude: float = CHROMA_FLICKER_AMPLITUDE, progress: Progress = None) -> Dict[str, Any]:
+    '''Average U or V that jumps from frame to frame inside a scene, in runs of consecutive frames.'''
+    clip = _prepare(clip)
+    if clip.format.color_family != vs.YUV:
+        return _result('chromaFlicker', 'skipped', 'no chroma planes')
+    fps = float(clip.fps) if clip.fps_num else 25.0
+    length = max(25, int(fps * 2))
+    first, last = int(clip.num_frames * skip), int(clip.num_frames * (1 - skip)) - length
+    if last <= first:
+        first, last = 0, max(0, clip.num_frames - length)
+    count = max(1, min(CHROMA_FLICKER_WINDOWS, (last - first) // length + 1))
+    starts = sorted({first + (last - first) * i // max(1, count - 1) for i in range(count)}) if count > 1 else [first]
+    picked = [n for s in starts for n in range(s, min(clip.num_frames, s + length))]
+    y = _splice(_crop(_raw(clip), crop), picked)
+    stats: List[Tuple[vs.VideoNode, List[str]]] = [(core.std.PlaneStats(y, _splice(_prev(_crop(_raw(clip), crop)), picked), prop='VY'),
+                                                     ['VYAverage', 'VYDiff'])]
+    for key, p in (('VU', 1), ('VV', 2)):
+        stats.append((core.std.PlaneStats(_splice(_crop(_raw(clip, p), _plane_crop(clip, p, crop)), picked), prop=key), [key + 'Average']))
+    values = _collect(len(picked), stats, progress, 'chromaFlicker')
+    radius = max(2, int(round(fps / 4)))
+    unit = max(_unit(1, clip), 1e-9)
+    residuals: Dict[str, List[float]] = {'u': [], 'v': [], 'y': []}
+    flicker_frames: List[int] = []
+    for w, start in enumerate(starts):
+        part = values[w * length:(w + 1) * length]
+        cut = [bool(s) and s['VYDiff'] > CUT_DIFF for s in part]
+        window_res: Dict[str, List[float]] = {'u': [], 'v': [], 'y': []}
+        for n in range(len(part)):
+            if not part[n]:
+                continue
+            lo, hi = n, n
+            while lo > max(0, n - radius) and not cut[lo]:
+                lo -= 1
+            while hi < min(len(part) - 1, n + radius) and not cut[hi + 1]:
+                hi += 1
+            near = [part[k] for k in range(lo, hi + 1) if part[k]]
+            if len(near) < 5:
+                continue
+            for name, key in (('u', 'VUAverage'), ('v', 'VVAverage'), ('y', 'VYAverage')):
+                window_res[name].append(abs(part[n][key] - sorted(s[key] for s in near)[len(near) // 2]) / unit)
+        for name in residuals:
+            residuals[name].extend(window_res[name])
+        chroma = max((statistics.median(window_res[n]) for n in ('u', 'v') if window_res[n]), default=0.0)
+        if chroma > amplitude and window_res['y'] and chroma > statistics.median(window_res['y']):
+            flicker_frames.extend(range(start, min(clip.num_frames, start + length)))
+    medians = {name: round(statistics.median(r), 3) for name, r in residuals.items() if r}
+    findings: List[Dict[str, Any]] = []
+    if flicker_frames:
+        value = max(medians.get('u', 0.0), medians.get('v', 0.0))
+        findings.append(_finding('chromaFlicker', min(0.6, 0.2 + len(flicker_frames) / len(picked) * 0.4), _merge(flicker_frames, length),
+                                 flicker_frames[::length], value,
+                                 'average chroma jumps by %.2f (8 bit) from frame to frame, luma by %.2f' % (value, medians.get('y', 0.0)),
+                                 region={'median': medians}, fix={'kind': 'chromaDeflicker', 'args': {}}))
+    return _result('chromaFlicker', frames=len(picked), findings=findings, median=medians)
+
+
+# ---------------------------------------------------------------- w: head switching
+
+HEAD_RATIO = 2.5
+HEAD_BANDS = (2, 4, 8, 12, 16)
+
+
+def detect_head_switching(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, samples: int = 60, skip: float = 0.03,
+                          crop: Optional[Sequence[int]] = None, ratio: float = HEAD_RATIO, progress: Progress = None) -> Dict[str, Any]:
+    '''Bottom rows that do not continue the picture above them (VHS head switching): line to line change at the bottom against above.'''
+    clip = _prepare(clip)
+    picked = _frames(clip, frames, samples, skip)
+    y = _splice(_crop(_raw(clip), crop), picked)
+    height = y.height
+    # band sizes grow with the height: captures are often upscaled
+    factor = max(1.0, height / 576.0)
+    bands = [max(1, int(round(b * factor))) for b in HEAD_BANDS]
+    change = core.std.Expr([y, _shifted(y, 1)], 'x y - abs')
+    ref_top = height - 3 * bands[-1]
+    if ref_top < height // 2:
+        return _result('headSwitching', 'skipped', 'picture too low')
+    stats = [(core.std.PlaneStats(core.std.Crop(change, top=ref_top, bottom=2 * bands[-1]), prop='Wr'), ['WrAverage'])]
+    for band in bands:
+        stats.append((core.std.PlaneStats(core.std.Crop(change, top=height - band), prop='W%d' % band), ['W%dAverage' % band]))
+    values = [v for v in _collect(len(picked), stats, progress, 'headSwitching') if v]
+    rows = 0
+    share = 0.0
+    value = 0.0
+    for band in bands:
+        ratios = [v['W%dAverage' % band] / v['WrAverage'] for v in values if v['WrAverage'] > 1e-6]
+        hits = sum(1 for r in ratios if r >= ratio)
+        if ratios and hits >= len(ratios) * 0.5:
+            rows, share, value = band, hits / len(ratios), statistics.median(ratios)
+    findings: List[Dict[str, Any]] = []
+    if rows:
+        findings.append(_finding('headSwitching', min(0.6, 0.2 + share * 0.4), [[0, clip.num_frames - 1]], picked[:5], value,
+                                 'the bottom %d rows change %.1f x more from line to line than the picture above in %.0f %% of the samples'
+                                 % (rows, value, share * 100), region={'side': 'bottom', 'width': rows},
+                                 fix={'kind': 'crop', 'args': {'bottom': rows}}))
+    return _result('headSwitching', frames=len(values), findings=findings, rows=rows)
+
+
+# ---------------------------------------------------------------- x: timebase jitter
+
+JITTER_RATIO = 1.8
+# a field has half the lines: clean SD fields reach 2.9
+JITTER_RATIO_FIELD = 3.2
+VLINE_PERSISTENCE = 0.6
+
+
+def _field(clip: vs.VideoNode, interlaced: bool) -> vs.VideoNode:
+    '''Of an interlaced picture the first field: its comb lines are not mistaken for tape errors; progressive pictures stay whole.'''
+    return core.std.SelectEvery(core.std.SeparateFields(clip, tff=True), 2, 0) if interlaced else clip
+
+
+def _shifted_h(clip: vs.VideoNode, columns: int) -> vs.VideoNode:
+    '''The clip moved right (columns > 0) or left by whole columns, the edge column repeated.'''
+    if columns > 0:
+        edge = core.std.Crop(clip, right=clip.width - 1)
+        return core.std.StackHorizontal([edge] * columns + [core.std.Crop(clip, right=columns)])
+    edge = core.std.Crop(clip, left=clip.width - 1)
+    return core.std.StackHorizontal([core.std.Crop(clip, left=-columns)] + [edge] * (-columns))
+
+
+def detect_jitter(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, samples: int = 40, skip: float = 0.03,
+                  crop: Optional[Sequence[int]] = None, exclude: Sequence[int] = (), ratio: float = JITTER_RATIO,
+                  interlaced: bool = False, progress: Progress = None) -> Dict[str, Any]:
+    '''Vertical edges that wobble from line to line (timebase errors): change of the horizontal gradient between rows at them.'''
+    clip = _prepare(clip)
+    picked = _without(_frames(clip, frames, samples, skip), exclude)
+    y = core.std.BoxBlur(_field(_splice(_crop(_raw(clip), crop), picked), interlaced), hradius=1, vradius=0)
+    gx = core.std.Expr([_shifted_h(y, -1), _shifted_h(y, 1)], 'x y - abs')
+    gy = core.std.Expr([_shifted(y, -1), _shifted(y, 1)], 'x y - abs')
+    # vertical edges: strong across, weak along
+    mask = core.std.Expr([gx, gy], 'x 0.08 > x y 3 * > and 1 0 ?')
+    wobble = core.std.Expr([gx, _shifted(gx, 1), _shifted(gx, -1)], 'x y - abs x z - abs + 2 /')
+    stats = _masked(wobble, mask, 'Jw') + _masked(gx, mask, 'Jg')
+    values = [v for v in _collect(len(picked), stats, progress, 'jitter') if v]
+    ratios = []
+    for v in values:
+        w, g = _mean(v, 'Jw'), _mean(v, 'Jg')
+        if w is not None and g:
+            ratios.append(w / g * 10)
+    value = statistics.median(ratios) if ratios else 0.0
+    findings: List[Dict[str, Any]] = []
+    if len(ratios) >= max(3, len(values) // 3) and value >= (max(ratio, JITTER_RATIO_FIELD) if interlaced else ratio):
+        findings.append(_finding('jitter', min(0.5, value / 5), [[0, clip.num_frames - 1]], picked[:5], value,
+                                 'vertical edges change %.2f (per 10 of their strength) from line to line' % value,
+                                 fix={'kind': 'tbc', 'args': {}}))
+    return _result('jitter', frames=len(ratios), findings=findings, ratio=round(value, 3))
+
+
+# ---------------------------------------------------------------- y: chroma combing
+
+CHROMA_COMB_SHARE = 0.02
+
+
+def _comb(plane: vs.VideoNode, threshold: float) -> vs.VideoNode:
+    return core.std.Expr([plane, _shifted(plane, 1), _shifted(plane, -1)], 'x y - x z - * 0 > x y - abs x z - abs min %g > and 1 0 ?' % threshold)
+
+
+def detect_chroma_combing(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, samples: int = 40, skip: float = 0.03,
+                          crop: Optional[Sequence[int]] = None, share: float = CHROMA_COMB_SHARE, progress: Progress = None) -> Dict[str, Any]:
+    '''Comb lines in the chroma planes while the luma is not combed (chroma upsampling error, fields mixed in the chroma).'''
+    clip = _prepare(clip)
+    if clip.format.color_family != vs.YUV:
+        return _result('chromaCombing', 'skipped', 'no chroma planes')
+    picked = _frames(clip, frames, samples, skip)
+    limit = _unit(6, clip)
+    stats = [(core.std.PlaneStats(_comb(_splice(_crop(_raw(clip), crop), picked), limit), prop='Ky'), ['KyAverage'])]
+    for key, p in (('Ku', 1), ('Kv', 2)):
+        plane = _splice(_crop(_raw(clip, p), _plane_crop(clip, p, crop)), picked)
+        stats.append((core.std.PlaneStats(_comb(plane, limit), prop=key), [key + 'Average']))
+    values = [v for v in _collect(len(picked), stats, progress, 'chromaCombing') if v]
+    hits = []
+    shares = []
+    for v in values:
+        chroma = max(v['KuAverage'], v['KvAverage'])
+        shares.append(chroma)
+        hits.append(chroma >= share and chroma >= 3 * v['KyAverage'])
+    findings: List[Dict[str, Any]] = []
+    part = sum(hits) / len(hits) if hits else 0.0
+    if part >= 0.3:
+        value = statistics.median([s for s, h in zip(shares, hits) if h])
+        findings.append(_finding('chromaCombing', min(0.6, 0.2 + part * 0.4), [[0, clip.num_frames - 1]], picked[:5], value,
+                                 '%.1f %% of the chroma pixels are combed while the luma is not, in %d of %d samples' % (value * 100, sum(hits), len(hits)),
+                                 fix={'kind': 'chromaDeinterlace', 'args': {}}))
+    return _result('chromaCombing', frames=len(values), findings=findings, share=round(statistics.median(shares), 4) if shares else 0.0)
+
+
+# ---------------------------------------------------------------- z: vertical lines and bands
+
+def detect_vertical_lines(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, samples: int = 120, skip: float = 0.03,
+                          crop: Optional[Sequence[int]] = None, deviation: float = LINE_DEVIATION, progress: Progress = None) -> Dict[str, Any]:
+    '''Single columns or narrow bands that stand out from their neighbours over the whole height (CCD stripes, scanner lines).'''
+    clip = _prepare(clip)
+    picked = _frames(clip, frames, samples, skip)
+    y = core.std.Transpose(_splice(_crop(_raw(clip), crop), picked))
+    columns = core.resize.Bilinear(y, width=4, height=y.height)
+    strips = []
+    for distance in (1, 2, 6):
+        line = _row_line(columns, distance)
+        strips.append([core.std.Crop(line, left=i, right=3 - i) for i in range(4)])
+    whole = [core.std.Expr(parts, 'x y * 0 > y z * 0 > and z a * 0 > and x abs y abs min z abs min a abs min 0 ?') for parts in strips]
+    line = core.std.Crop(core.std.Expr(whole, 'x y max z max'), top=7, bottom=7)
+    hit = core.std.Expr(line, 'x %g > 1 0 ?' % _unit(deviation, clip))
+    stats = [(core.std.PlaneStats(line, prop='ZL'), ['ZLMax']), (core.std.PlaneStats(hit, prop='ZH'), ['ZHAverage'])]
+    values = _collect(len(picked), stats, progress, 'verticalLines')
+    width = line.height
+    hits: List[bool] = []
+    strength: List[float] = []
+    counts: List[float] = []
+    for v in values:
+        count = v['ZHAverage'] * width if v else 0.0
+        good = bool(v) and 0.5 <= count <= max(3.0, LINE_ROWS * width)
+        hits.append(good)
+        if good:
+            strength.append(v['ZLMax'] / max(_unit(1, clip), 1e-9))
+            counts.append(count)
+    measured = [v for v in values if v]
+    part = len(strength) / len(measured) if measured else 0.0
+    findings: List[Dict[str, Any]] = []
+    # vertical content edges stand out in up to half of the samples of clean sources
+    if part >= VLINE_PERSISTENCE and strength:
+        value = statistics.median(strength)
+        findings.append(_finding('verticalLines', min(0.7, 0.2 + part * 0.5), _runs(picked, hits, clip.num_frames),
+                                 [n for n, h in zip(picked, hits) if h], value,
+                                 'single columns or bands stand out by %.1f (8 bit) over the whole height in %d of %d samples, about %.0f columns'
+                                 % (value, len(strength), len(measured), statistics.median(counts)),
+                                 region={'columns': round(statistics.median(counts), 1)}, fix={'kind': 'descratch', 'args': {}}))
+    return _result('verticalLines', frames=len(measured), findings=findings, share=round(part, 3))
+
+
+# ---------------------------------------------------------------- comets: tape dropouts
+
+COMET_LEVEL = 25
+COMET_PIXELS = 20
+# thin details of clean SD fields give up to 3 frames
+COMET_FRAMES_FIELD = 5
+
+
+def detect_comets(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, samples: int = 120, skip: float = 0.03,
+                  crop: Optional[Sequence[int]] = None, exclude: Sequence[int] = (), interlaced: bool = False,
+                  progress: Progress = None) -> Dict[str, Any]:
+    '''Short bright horizontal streaks that exist in one frame only (tape dropouts, comets).'''
+    clip = _prepare(clip)
+    picked = _without(_frames(clip, frames, samples, skip), exclude)
+    full = _crop(_raw(clip), crop)
+    y = _field(_splice(full, picked), interlaced)
+    level = _unit(COMET_LEVEL, clip)
+    rows = core.std.Expr([y, _shifted(y, 1), _shifted(y, -1)], 'x y - x z - min')
+    times = core.std.Expr([y, _field(_splice(_prev(full), picked), interlaced), _field(_splice(_next(full), picked), interlaced)], 'x y - x z - min')
+    streak = core.std.Expr([rows, times], 'x %g > y %g > and 1 0 ?' % (level, level))
+    # runs of at least 7 pixels in a row
+    for _ in range(3):
+        streak = core.std.Minimum(streak, coordinates=[0, 0, 0, 1, 1, 0, 0, 0])
+    stats = [(core.std.PlaneStats(streak, prop='Ec'), ['EcAverage'])]
+    values = _collect(len(picked), stats, progress, 'comets')
+    area = y.width * y.height
+    hit_frames = [n for n, v in zip(picked, values) if v and v['EcAverage'] * area >= COMET_PIXELS]
+    findings: List[Dict[str, Any]] = []
+    if len(hit_frames) >= (COMET_FRAMES_FIELD if interlaced else 2):
+        findings.append(_finding('comets', min(0.6, 0.2 + len(hit_frames) / len(picked)), _merge(hit_frames, 1), hit_frames, len(hit_frames),
+                                 'short bright streaks in single frames in %d of %d samples' % (len(hit_frames), len(picked)),
+                                 fix={'kind': 'despot', 'args': {}}))
+    return _result('comets', frames=len([v for v in values if v]), findings=findings, hits=len(hit_frames))
+
+
+# ---------------------------------------------------------------- colour cast
+
+CAST_LEVEL = 6.0
+
+
+def detect_color_cast(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, samples: int = 40, skip: float = 0.03,
+                      crop: Optional[Sequence[int]] = None, level: float = CAST_LEVEL, progress: Progress = None) -> Dict[str, Any]:
+    '''A tint of bright, nearly gray areas (white balance): average U and V there against neutral.'''
+    clip = _prepare(clip)
+    if clip.format.color_family != vs.YUV:
+        return _result('colorCast', 'skipped', 'no chroma planes')
+    picked = _frames(clip, frames, samples, skip)
+    neutral = 0.5 if clip.format.sample_type == vs.FLOAT else float(1 << (clip.format.bits_per_sample - 1)) / _peak(clip)
+    u = core.std.Expr(_splice(_crop(_raw(clip, 1), _plane_crop(clip, 1, crop)), picked), 'x %g -' % neutral)
+    v = core.std.Expr(_splice(_crop(_raw(clip, 2), _plane_crop(clip, 2, crop)), picked), 'x %g -' % neutral)
+    y = core.resize.Bilinear(_splice(_crop(_raw(clip), crop), picked), u.width, u.height)
+    gray = core.std.Expr([y, u, v], 'x 0.45 > y abs z abs + %g < and 1 0 ?' % _unit(15, clip))
+    stats = _masked(u, gray, 'Gu') + _masked(v, gray, 'Gv')
+    values = [x for x in _collect(len(picked), stats, progress, 'colorCast') if x]
+    unit = max(_unit(1, clip), 1e-9)
+    tints = []
+    for x in values:
+        du, dv = _mean(x, 'Gu'), _mean(x, 'Gv')
+        if du is not None and dv is not None and x['GumAverage'] >= 0.01:
+            tints.append((du / unit, dv / unit))
+    findings: List[Dict[str, Any]] = []
+    du = statistics.median(t[0] for t in tints) if tints else 0.0
+    dv = statistics.median(t[1] for t in tints) if tints else 0.0
+    value = math.hypot(du, dv)
+    if len(tints) >= max(3, len(values) // 3) and value >= level:
+        # graded films tint gray areas as much as a wrong white balance does: not calibrated
+        findings.append(_finding('colorCast', min(0.5, value / 20), [[0, clip.num_frames - 1]], picked[:5], value,
+                                 'bright gray areas are tinted by U %+.1f, V %+.1f (8 bit)' % (du, dv),
+                                 region={'u': round(du, 2), 'v': round(dv, 2)}, fix={'kind': 'whiteBalance', 'args': {}}, calibrated=False))
+    return _result('colorCast', frames=len(tints), findings=findings, tint={'u': round(du, 3), 'v': round(dv, 3)})
+
+
+# ---------------------------------------------------------------- field order
+
+FIELD_ORDER_RATIO = 1.25
+
+
+def _field_ratio(y: vs.VideoNode, tff: bool, picked: Sequence[int]) -> Tuple[vs.VideoNode, vs.VideoNode]:
+    '''Stat clips of the change within each frame (first to second field) and across to the next frame, in this field order.'''
+    # the field order flag of the source would win over tff
+    fields = core.std.SeparateFields(core.std.RemoveFrameProps(y, '_FieldBased'), tff=tff)
+    first = core.std.SelectEvery(fields, 2, 0)
+    second = core.std.SelectEvery(fields, 2, 1)
+    following = first[1:] + first[-1]
+    within = core.std.PlaneStats(_splice(first, picked), _splice(second, picked), prop='F%sw' % ('t' if tff else 'b'))
+    across = core.std.PlaneStats(_splice(second, picked), _splice(following, picked), prop='F%sa' % ('t' if tff else 'b'))
+    return within, across
+
+
+def detect_field_order(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, samples: int = 40, skip: float = 0.03,
+                       crop: Optional[Sequence[int]] = None, scantype: Optional[str] = None, ratio: float = FIELD_ORDER_RATIO,
+                       progress: Progress = None) -> Dict[str, Any]:
+    '''The field order that gives even motion: with the wrong order the change across frames is much larger than within them.'''
+    clip = _prepare(clip)
+    if scantype not in ('tff', 'bff'):
+        return _result('fieldOrder', 'skipped', 'not interlaced')
+    picked = [n for n in _frames(clip, frames, samples, skip) if n < clip.num_frames - 1]
+    y = _crop(_raw(clip), crop)
+    stats: List[Tuple[vs.VideoNode, List[str]]] = []
+    for tff in (True, False):
+        within, across = _field_ratio(y, tff, picked)
+        key = 't' if tff else 'b'
+        stats += [(within, ['F%swDiff' % key]), (across, ['F%saDiff' % key])]
+    values = [x for x in _collect(len(picked), stats, progress, 'fieldOrder') if x]
+    ratios: Dict[str, List[float]] = {'tff': [], 'bff': []}
+    for x in values:
+        for key, name in (('t', 'tff'), ('b', 'bff')):
+            within = x['F%swDiff' % key]
+            # still frames tell nothing about the order
+            if within > _unit(1, clip):
+                ratios[name].append(x['F%saDiff' % key] / within)
+    medians = {name: round(statistics.median(r), 3) for name, r in ratios.items() if r}
+    findings: List[Dict[str, Any]] = []
+    other = 'bff' if scantype == 'tff' else 'tff'
+    if len(ratios[scantype]) >= 5 and other in medians and medians[scantype] >= ratio and medians[other] < medians[scantype] / ratio:
+        findings.append(_finding('wrongFieldOrder', 0.7, [[0, clip.num_frames - 1]], picked[:5], medians[scantype],
+                                 'with %s first the change across frames is %.2f x the change within them, with %s first %.2f x'
+                                 % (scantype.upper(), medians[scantype], other.upper(), medians[other]),
+                                 region={'order': other}, fix={'kind': 'fieldOrder', 'args': {'order': other}}))
+    return _result('fieldOrder', frames=len(values), findings=findings, ratio=medians)
+
+
+def _interlaced(scantype: Optional[str]) -> bool:
+    '''Interlaced by the scan type, given or found by the combing check; a field order flag alone is often set on progressive content.'''
+    return scantype in ('tff', 'bff')
+
+
 # ---------------------------------------------------------------- all checks
 
 # checks that only look at single frames: they share one node of the sample frames
-SPATIAL = ('d', 'a', 'g', 'h', 'b', 'c', 'l', 'm')
+SPATIAL = ('d', 'a', 'g', 'h', 'b', 'c', 'l', 'm', 's', 't', 'u', 'w', 'x', 'y', 'z')
 
 
 def _sample_clip(clip: vs.VideoNode, picked: Sequence[int]) -> vs.VideoNode:
@@ -1535,7 +2036,9 @@ def _remap(result: Dict[str, Any], picked: Sequence[int], total: int) -> Dict[st
 CHECKS = [('d', 'crop'), ('a', 'dirtyEdges'), ('g', 'levels'), ('e', 'brokenFrames'), ('i', 'cadence'), ('o', 'flicker'),
           ('h', 'combing'), ('f', 'blocking'), ('b', 'banding'), ('c', 'aliasing'), ('l', 'chromaShift'), ('m', 'halos'),
           ('n', 'noise'), ('j', 'blends'), ('k', 'nativeResolution'), ('p', 'staticOverlay'), ('q', 'rainbowDotCrawl'),
-          ('r', 'scratchesDirt')]
+          ('r', 'scratchesDirt'), ('s', 'lumaLines'), ('t', 'chromaBleeding'), ('u', 'chromaNoise'), ('v', 'chromaFlicker'),
+          ('w', 'headSwitching'), ('x', 'jitter'), ('y', 'chromaCombing'), ('z', 'verticalLines'), ('comets', 'comets'),
+          ('colorCast', 'colorCast'), ('fieldOrder', 'fieldOrder')]
 
 
 def detect_issues(clip: vs.VideoNode, checks: Optional[Sequence[str]] = None, frames: Optional[Sequence[int]] = None,
@@ -1574,7 +2077,7 @@ def detect_issues(clip: vs.VideoNode, checks: Optional[Sequence[str]] = None, fr
             emit(public)
         return result
 
-    if crop is None and any(k in keys for k in 'abcfglmnpqr'):
+    if crop is None and (any(k in keys for k in 'abcfglmnpqrstuvwxyz') or any(k in keys for k in ('comets', 'colorCast', 'fieldOrder'))):
         if 'd' in keys:
             crop_result = run('d', 'crop', check_crop, frames=picked)
         elif sampled is not None:
@@ -1590,7 +2093,7 @@ def detect_issues(clip: vs.VideoNode, checks: Optional[Sequence[str]] = None, fr
     sample_args = {'frames': picked, 'crop': crop}
     scan = None
     combed: List[int] = []
-    if 'h' not in keys and any(k in keys for k in 'cfrj'):
+    if 'h' not in keys and (any(k in keys for k in 'cfrjsx') or 'comets' in keys or 'fieldOrder' in keys):
         # combed frames would pass for aliasing, blocks or specks
         try:
             if sampled is not None:
@@ -1643,6 +2146,28 @@ def detect_issues(clip: vs.VideoNode, checks: Optional[Sequence[str]] = None, fr
             run(key, name, detect_rainbow_dotcrawl, **sample_args)
         elif key == 'r':
             run(key, name, detect_scratches_dirt, exclude=combed, **sample_args)
+        elif key == 's':
+            run(key, name, detect_luma_lines, exclude=combed, **sample_args)
+        elif key == 't':
+            run(key, name, detect_chroma_bleeding, **sample_args)
+        elif key == 'u':
+            run(key, name, estimate_chroma_noise, **sample_args)
+        elif key == 'v':
+            run(key, name, detect_chroma_flicker, crop=crop)
+        elif key == 'w':
+            run(key, name, detect_head_switching, **sample_args)
+        elif key == 'x':
+            run(key, name, detect_jitter, exclude=combed, interlaced=_interlaced(scantype), **sample_args)
+        elif key == 'y':
+            run(key, name, detect_chroma_combing, **sample_args)
+        elif key == 'z':
+            run(key, name, detect_vertical_lines, **sample_args)
+        elif key == 'comets':
+            run(key, name, detect_comets, exclude=combed, interlaced=_interlaced(scantype), **sample_args)
+        elif key == 'colorCast':
+            run(key, name, detect_color_cast, **sample_args)
+        elif key == 'fieldOrder':
+            run(key, name, detect_field_order, scantype=scantype, crop=crop)
     return {'version': VERSION, 'crop': crop, 'samples': len(picked), 'results': results}
 
 
