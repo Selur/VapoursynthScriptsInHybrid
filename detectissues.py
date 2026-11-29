@@ -20,7 +20,7 @@ import vapoursynth as vs
 
 core = vs.core
 
-VERSION = '1.0'
+VERSION = '1.1'
 PREFIX = 'DETECT '
 PROGRESS_INTERVAL = 0.5
 
@@ -1189,12 +1189,20 @@ NOISE_SIGMA = 2.5
 
 
 def estimate_noise(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, samples: int = 40, skip: float = 0.03,
-                   crop: Optional[Sequence[int]] = None, sigma: float = NOISE_SIGMA, progress: Progress = None) -> Dict[str, Any]:
-    '''Noise in flat areas per brightness band (spatial), and frame to frame in flat static areas (temporal).'''
+                   crop: Optional[Sequence[int]] = None, sigma: float = NOISE_SIGMA, scantype: Optional[str] = None,
+                   progress: Progress = None) -> Dict[str, Any]:
+    '''Noise in flat areas per brightness band (spatial), and frame to frame in flat static areas (temporal).
+
+    An interlaced source (scantype tff or bff) is measured behind a bob: a deinterlacer removes part of the noise, and
+    only what is left behind it is there to denoise. The first field of each frame is measured.
+    '''
     clip = _prepare(clip)
     picked = _frames(clip, frames, samples, skip)
-    y_full = _crop(_raw(clip), crop)
-    y = _splice(y_full, picked)
+    bobbed = _interlaced(scantype)
+    measured_clip = core.resize.Bob(clip, tff=scantype != 'bff') if bobbed else clip
+    positions = [2 * n for n in picked] if bobbed else picked
+    y_full = _crop(_raw(measured_clip), crop)
+    y = _splice(y_full, positions)
     flat = core.std.Expr(core.std.Sobel(core.std.BoxBlur(y, hradius=1, vradius=1)), 'x 0.03 < 1 0 ?')
     if _has('zsmooth', 'RemoveGrain'):
         smoothed = core.zsmooth.RemoveGrain(y, mode=20)
@@ -1206,11 +1214,12 @@ def estimate_noise(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, s
     for name, expr in bands.items():
         mask = core.std.Expr([flat, core.std.Expr(y, expr)], 'x y *')
         stats.extend(_masked(residual, mask, 'N' + name[0]))
-    prev_full = _prev(y_full)
+    # behind a bob the field of the same parity is two frames back; the other one sits half a line off
+    prev_full = _prev(_prev(y_full)) if bobbed else _prev(y_full)
     static = core.std.Expr([core.std.BoxBlur(y_full, hradius=2, vradius=2), core.std.BoxBlur(prev_full, hradius=2, vradius=2)],
                            'x y - abs %g < 1 0 ?' % _unit(1.5, clip))
-    t_mask = core.std.Expr([flat, _splice(static, picked)], 'x y *')
-    t_diff = core.std.Expr([y, _splice(prev_full, picked)], 'x y - abs')
+    t_mask = core.std.Expr([flat, _splice(static, positions)], 'x y *')
+    t_diff = core.std.Expr([y, _splice(prev_full, positions)], 'x y - abs')
     stats.extend(_masked(t_diff, t_mask, 'Nt'))
     values = [v for v in _collect(len(picked), stats, progress, 'noise') if v]
     scale = 255.0 * 1.25
@@ -1224,9 +1233,10 @@ def estimate_noise(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, s
     level = max(spatial) if spatial else 0.0
     if level >= sigma:
         findings.append(_finding('noise', min(0.6, level / 12), [[0, clip.num_frames - 1]], picked[:5], level,
-                                 'noise sigma (8 bit) per band %s' % found, region={'sigma': found},
+                                 'noise sigma (8 bit) per band %s%s' % (found, ', measured behind a bob deinterlace' if bobbed else ''),
+                                 region={'sigma': found},
                                  fix={'kind': 'denoise', 'args': {'sigma': round(level, 2)}}))
-    return _result('noise', frames=len(values), findings=findings, sigma=found,
+    return _result('noise', frames=len(values), findings=findings, sigma=found, deinterlaced=bobbed,
                    measures={'noiseSigma': level if spatial else None, 'noiseTemporal': found.get('temporal')})
 
 
@@ -2095,7 +2105,7 @@ def detect_issues(clip: vs.VideoNode, checks: Optional[Sequence[str]] = None, fr
     sample_args = {'frames': picked, 'crop': crop}
     scan = None
     combed: List[int] = []
-    if 'h' not in keys and (any(k in keys for k in 'cfrjsx') or 'comets' in keys or 'fieldOrder' in keys):
+    if 'h' not in keys and (any(k in keys for k in 'cfrjsxn') or 'comets' in keys or 'fieldOrder' in keys):
         # combed frames would pass for aliasing, blocks or specks
         try:
             if sampled is not None:
@@ -2137,7 +2147,8 @@ def detect_issues(clip: vs.VideoNode, checks: Optional[Sequence[str]] = None, fr
         elif key == 'm':
             run(key, name, detect_halos, **sample_args)
         elif key == 'n':
-            run(key, name, estimate_noise, **sample_args)
+            # a job result is measured as it is: its filters have dealt with the fields
+            run(key, name, estimate_noise, scantype=None if filtered else scantype, **sample_args)
         elif key == 'j':
             run(key, name, detect_blended_fields, scantype=scantype, **sample_args)
         elif key == 'k':
