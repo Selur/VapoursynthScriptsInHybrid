@@ -20,7 +20,7 @@ import vapoursynth as vs
 
 core = vs.core
 
-VERSION = '1.7'
+VERSION = '1.8'
 PREFIX = 'DETECT '
 PROGRESS_INTERVAL = 0.5
 
@@ -2245,7 +2245,7 @@ def quality_guard(result: vs.VideoNode, original: vs.VideoNode, frames: Sequence
 
 TEXTURED_EDGE = 0.08
 FLAT_EDGE = 0.03
-TUNE_METRICS = ('ssimulacra2', 'detail', 'fine', 'flat', 'textured', 'temporal', 'shift', 'blockStep', 'chromaDetail', 'chromaChange', 'overshoot')
+TUNE_METRICS = ('ssimulacra2', 'detail', 'fine', 'flat', 'textured', 'temporal', 'shift', 'blockStep', 'chromaDetail', 'chromaChange', 'overshoot', 'flicker')
 CHROMA_EDGE = 0.04
 
 
@@ -2311,6 +2311,8 @@ def tune_metrics(result: vs.VideoNode, reference: vs.VideoNode, frames: Sequence
     chromaChange: mean change of the chroma planes (8 bit), the higher of U and V. Both only for YUV.
     overshoot: how far the result leaves the value range of its 5x5 neighbourhood in the input, in textured areas
         (8 bit) - the halos a sharpener adds.
+    flicker: how far the mean luma of a frame of the result stands off the mean of its two neighbours (8 bit) - the
+        brightness that jumps from frame to frame; the input against itself gives the value before.
     crop (left, top, right, bottom): lines left out of the comparison, each side rounded up to an even count - the
         edge lines a border filter is meant to change.
     '''
@@ -2362,6 +2364,9 @@ def tune_metrics(result: vs.VideoNode, reference: vs.VideoNode, frames: Sequence
         stats += _masked(core.std.Expr([before, _splice(previous, frames)], 'x y - abs'), static, 'Tb')
     if 'shift' in wanted:
         stats += [(core.std.PlaneStats(after, prop='Ma'), ['MaAverage']), (core.std.PlaneStats(before, prop='Mb'), ['MbAverage'])]
+    if 'flicker' in wanted:
+        for key, clip in (('Lp', _prev(after_full)), ('Lc', after_full), ('Ln', _next(after_full))):
+            stats.append((core.std.PlaneStats(_splice(clip, frames), prop=key), [key + 'Average']))
     if 'overshoot' in wanted:
         highest = core.std.Maximum(core.std.Maximum(before))
         lowest = core.std.Minimum(core.std.Minimum(before))
@@ -2392,6 +2397,8 @@ def tune_metrics(result: vs.VideoNode, reference: vs.VideoNode, frames: Sequence
         found['temporal'] = _ratio(values, 'Ta', 'Tb')
     if 'overshoot' in wanted:
         found['overshoot'] = changed('Oa')
+    if 'flicker' in wanted:
+        found['flicker'] = round(statistics.mean(abs(v['LcAverage'] - (v['LpAverage'] + v['LnAverage']) / 2) for v in values) * 255, 3)
     if 'shift' in wanted:
         found['shift'] = round(statistics.median([abs(v['MaAverage'] - v['MbAverage']) for v in values]) * 255, 3)
     if chroma and 'chromaDetail' in wanted:
