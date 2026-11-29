@@ -20,7 +20,7 @@ import vapoursynth as vs
 
 core = vs.core
 
-VERSION = '1.4'
+VERSION = '1.5'
 PREFIX = 'DETECT '
 PROGRESS_INTERVAL = 0.5
 
@@ -1070,7 +1070,8 @@ def detect_aliasing(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, 
                                  [n for n, h in zip(picked, hits) if h], value,
                                  'edges change %.2f x more under line rebuilding than a clean reference in %d of %d samples' %
                                  (value, sum(hits), len(picked)), fix={'kind': 'antialias', 'args': {'direction': direction}}))
-    return _result('aliasing', frames=len(picked), findings=findings, median={k: round(m, 3) for k, m in medians.items()})
+    return _result('aliasing', frames=len(picked), findings=findings, median={k: round(m, 3) for k, m in medians.items()},
+                   measures={'aliasRatio': round(max(medians.values()), 3) if medians else None})
 
 
 # ---------------------------------------------------------------- l: chroma shift
@@ -1179,9 +1180,9 @@ def detect_halos(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, sam
                                      [n for n, h in zip(picked, hits) if h], value,
                                      'variation beside strong edges %.2f x the one farther away in %d of %d samples' %
                                      (value, sum(hits), len(picked)), fix={'kind': kind, 'args': {}}))
-    return _result('halos', frames=len(picked), findings=findings,
-                   median={'halo': round(statistics.median(halo_values), 3) if halo_values else None,
-                           'ringing': round(statistics.median(ring_values), 3) if ring_values else None})
+    median = {'halo': round(statistics.median(halo_values), 3) if halo_values else None,
+              'ringing': round(statistics.median(ring_values), 3) if ring_values else None}
+    return _result('halos', frames=len(picked), findings=findings, median=median, measures=dict(median))
 
 
 # ---------------------------------------------------------------- n: noise
