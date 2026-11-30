@@ -20,7 +20,7 @@ import vapoursynth as vs
 
 core = vs.core
 
-VERSION = '1.10'
+VERSION = '1.11'
 PREFIX = 'DETECT '
 PROGRESS_INTERVAL = 0.5
 
@@ -1490,8 +1490,9 @@ def detect_scratches_dirt(clip: vs.VideoNode, frames: Optional[Sequence[int]] = 
                           progress: Progress = None) -> Dict[str, Any]:
     '''Vertical lines that stand out of the column profile (scratches), specks on single frames only (dirt).
 
-    compensated: also 'dirtCompensated', the specks against motion compensated neighbours on every sample (needs mvtools).
-    Motion does not count there, so the value follows what a spot filter removes.'''
+    compensated: also 'dirtCompensated', the specks against motion compensated neighbours (needs mvtools). Motion does
+    not count there, so the value follows what a spot filter removes. Combed frames are left out as for the plain
+    specks; a clip whose samples are mostly combed gets no value and the note to deinterlace it first.'''
     if not _has('akarin', 'Expr'):
         return _unavailable('scratchesDirt', 'akarin')
     clip = _prepare(clip)
@@ -1532,15 +1533,20 @@ def detect_scratches_dirt(clip: vs.VideoNode, frames: Optional[Sequence[int]] = 
                                  fix={'kind': 'despot', 'args': {}}))
     measures = {'dirtSpecks': round(statistics.mean(v['DAverage'] for v in measured) * 1e4, 4) if measured else None,
                 'scratchColumns': round(statistics.mean(v['SAverage'] * y.width for v in measured), 3) if measured else None}
-    if compensated and _has('mv', 'Super'):
-        every = _frames(clip, frames, samples, skip)
-        moved = core.std.PlaneStats(_splice(_compensated_specks(_gray8(y_full)), every), prop='M')
-        shares = [v['MAverage'] for v in _collect(len(every), [(moved, ['MAverage'])], progress, 'scratchesDirt') if v]
+    note = ''
+    if compensated and interlaced:
+        note = 'the sampled frames are combed: deinterlace the source first'
+    elif compensated and _has('mv', 'Super'):
+        moved = core.std.PlaneStats(_splice(_compensated_specks(_gray8(y_full)), picked), prop='M')
+        shares = [v['MAverage'] for v in _collect(len(picked), [(moved, ['MAverage'])], progress, 'scratchesDirt') if v]
         measures['dirtCompensated'] = round(statistics.mean(shares) * 1e4, 4) if shares else None
-    return _result('scratchesDirt', frames=len(measured), findings=findings,
-                   median={'columns': round(statistics.median(v['SAverage'] * y.width for v in measured), 3) if measured else None,
-                           'specks': round(statistics.median(v['DAverage'] for v in measured), 7) if measured else None},
-                   measures=measures)
+    result = _result('scratchesDirt', frames=len(measured), findings=findings,
+                     median={'columns': round(statistics.median(v['SAverage'] * y.width for v in measured), 3) if measured else None,
+                             'specks': round(statistics.median(v['DAverage'] for v in measured), 7) if measured else None},
+                     measures=measures)
+    if note:
+        result['note'] = note
+    return result
 
 
 # ---------------------------------------------------------------- s: horizontal luma lines
