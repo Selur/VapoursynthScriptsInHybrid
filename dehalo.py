@@ -138,7 +138,7 @@ def EdgeCleaner(c: vs.VideoNode, strength: int = 10, rep: bool = True, rmode: in
     if rep:
       main = tool_function(tools, 'rg', 'Repair')(main, c, mode=rmode)
     EXPR = get_expr(tools)
-    PREWITT = core.edgemasks.ExPrewitt if pick_tool(tools, 'edgemasks', ('edgemasks', 'std')) == 'edgemasks' else core.std.Prewitt
+    PREWITT = core.edgemasks.Prewitt if pick_tool(tools, 'edgemasks', ('edgemasks', 'std')) == 'edgemasks' else core.std.Prewitt
     mask = (
         EXPR(PREWITT(c), expr=f'x {scale_value(4, 8, bits)} < 0 x {scale_value(32, 8, bits)} > {peak} x ? ?')
         .std.InvertMask()
@@ -245,7 +245,7 @@ def FineDehalo(
     # Main edges #
 
     # Basic edge detection, thresholding will be applied later
-    PREWITT = core.edgemasks.ExPrewitt if pick_tool(tools, 'edgemasks', ('edgemasks', 'std')) == 'edgemasks' else core.std.Prewitt
+    PREWITT = core.edgemasks.Prewitt if pick_tool(tools, 'edgemasks', ('edgemasks', 'std')) == 'edgemasks' else core.std.Prewitt
     edges = mask if mask is not None else PREWITT(src)
 
     vszip = pick_tool(tools, 'limiter', ('vszip', 'std'), lambda name: name == 'std' or hasattr(core, 'vszip')) == 'vszip'

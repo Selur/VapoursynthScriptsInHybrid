@@ -13,7 +13,7 @@ def RainbowSmooth(clip: vs.VideoNode, radius: int = 3, lthresh: int = 0, hthresh
             EXPR = get_expr(tools)
             mask = EXPR(clips=[clip.std.Maximum(planes=0), clip.std.Minimum(planes=0)], expr=["x y - 90 > 255 x y - 255 90 / * ?", "", ""])
         elif mask == "prewitt":
-            PREWITT = core.edgemasks.ExPrewitt if pick_tool(tools, 'edgemasks', ('edgemasks', 'std')) == 'edgemasks' else core.std.Prewitt
+            PREWITT = core.edgemasks.Prewitt if pick_tool(tools, 'edgemasks', ('edgemasks', 'std')) == 'edgemasks' else core.std.Prewitt
             mask = PREWITT(clip, planes=0)
         elif mask == "sobel":
             SOBEL = core.edgemasks.Sobel if pick_tool(tools, 'edgemasks', ('edgemasks', 'std')) == 'edgemasks' else core.std.Sobel

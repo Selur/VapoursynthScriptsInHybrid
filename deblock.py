@@ -202,7 +202,7 @@ def AutoDeblock(src: vs.VideoNode, edgevalue: int = 24, db1: int = 1, db2: int =
         if deblocky: planes.append(0)
         if deblockuv: planes.extend([1, 2])
 
-    PREWITT = core.edgemasks.ExPrewitt if pick_tool(tools, 'edgemasks', ('edgemasks', 'std')) == 'edgemasks' else core.std.Prewitt
+    PREWITT = core.edgemasks.Prewitt if pick_tool(tools, 'edgemasks', ('edgemasks', 'std')) == 'edgemasks' else core.std.Prewitt
     orig = PREWITT(src)
     EXPR = get_expr(tools)
     orig = EXPR(orig, f"x {edgevalue} >= {maxvalue} x ?")

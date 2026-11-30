@@ -171,7 +171,7 @@ def HQDeringmod(
     # Post-Process: Ringing Mask Generating
     if ringmask is None:
         expr = f'x {scale(mthr, peak)} < 0 x ?'
-        PREWITT = core.edgemasks.ExPrewitt if pick_tool(tools, 'edgemasks', ('edgemasks', 'std')) == 'edgemasks' else core.std.Prewitt
+        PREWITT = core.edgemasks.Prewitt if pick_tool(tools, 'edgemasks', ('edgemasks', 'std')) == 'edgemasks' else core.std.Prewitt
         prewittm = EXPR(PREWITT(input, planes=0), expr=expr if is_gray else [expr, ''])
         fmask = _hysteresis_fn(tools)(getattr(prewittm, has_zsmooth).Median(planes=0), prewittm, planes=0) if has_zsmooth else _hysteresis_fn(tools)(prewittm.std.Median(planes=0), prewittm, planes=0)
         if mrad > 0:
