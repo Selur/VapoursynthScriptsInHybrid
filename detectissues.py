@@ -20,7 +20,7 @@ import vapoursynth as vs
 
 core = vs.core
 
-VERSION = '1.11'
+VERSION = '1.12'
 PREFIX = 'DETECT '
 PROGRESS_INTERVAL = 0.5
 
@@ -912,7 +912,8 @@ def _cambi_size(width: int, height: int) -> Optional[Tuple[int, int]]:
         width = 3840
     if width < 320 or width > 4 * height:
         return None
-    return width, height
+    # arm64 builds crash on many widths that are no multiple of 16 (706-718, 868, 1060, ...)
+    return max(320, int(round(width / 16)) * 16), height
 
 
 def detect_banding(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, samples: int = 120, skip: float = 0.03,
