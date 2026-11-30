@@ -20,7 +20,7 @@ import vapoursynth as vs
 
 core = vs.core
 
-VERSION = '1.8'
+VERSION = '1.9'
 PREFIX = 'DETECT '
 PROGRESS_INTERVAL = 0.5
 
@@ -1188,6 +1188,7 @@ def detect_halos(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, sam
 # ---------------------------------------------------------------- n: noise
 
 NOISE_SIGMA = 2.5
+NOISE_AREA = 0.01
 
 
 def estimate_noise(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, samples: int = 40, skip: float = 0.03,
@@ -1227,7 +1228,8 @@ def estimate_noise(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, s
     scale = 255.0 * 1.25
     found: Dict[str, float] = {}
     for key, name in (('Nd', 'dark'), ('Nm', 'mid'), ('Nb', 'bright'), ('Nt', 'temporal')):
-        measured = [m for m in (_mean(v, key) for v in values) if m is not None]
+        # a band counts in the frames where it covers enough of the picture: a few pixels say nothing about the clip
+        measured = [m for m in (_mean(v, key) for v in values if v[key + 'mAverage'] >= NOISE_AREA) if m is not None]
         if measured:
             found[name] = round(statistics.median(measured) * scale / (math.sqrt(2) if key == 'Nt' else 1.0), 3)
     findings: List[Dict[str, Any]] = []
