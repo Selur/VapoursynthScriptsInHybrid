@@ -20,7 +20,7 @@ import vapoursynth as vs
 
 core = vs.core
 
-VERSION = '1.9'
+VERSION = '1.10'
 PREFIX = 'DETECT '
 PROGRESS_INTERVAL = 0.5
 
@@ -1470,13 +1470,28 @@ def detect_rainbow_dotcrawl(clip: vs.VideoNode, frames: Optional[Sequence[int]] 
 # ---------------------------------------------------------------- r: scratches and dirt
 
 DIRT_SHARE = 1e-4
+DIRT_STEP = 14
+DIRT_AGREE = 5
 SCRATCH_COLUMNS = 0.0
 
 
+def _compensated_specks(y8: vs.VideoNode) -> vs.VideoNode:
+    '''Pixels (255) that leave both motion compensated neighbours in the same direction while those agree; smoothed, so fine noise does not count.'''
+    sup = core.mv.Super(y8, pel=2, sharp=1)
+    vectors = [core.mv.Analyse(sup, isb=backward, delta=1, blksize=16, overlap=8, truemotion=True) for backward in (False, True)]
+    planes = [core.std.BoxBlur(c, hradius=1, vradius=1) for c in [y8] + [core.mv.Compensate(y8, sup, v) for v in vectors]]
+    spot = core.akarin.Expr(planes, 'x y - x z - * 0 > x y - abs %d > and x z - abs %d > and y z - abs %d < and 255 0 ?' %
+                            (DIRT_STEP, DIRT_STEP, DIRT_AGREE))
+    return core.std.Median(spot)
+
+
 def detect_scratches_dirt(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, samples: int = 60, skip: float = 0.03,
-                          crop: Optional[Sequence[int]] = None, exclude: Sequence[int] = (),
+                          crop: Optional[Sequence[int]] = None, exclude: Sequence[int] = (), compensated: bool = False,
                           progress: Progress = None) -> Dict[str, Any]:
-    '''Vertical lines that stand out of the column profile (scratches), specks on single frames only (dirt).'''
+    '''Vertical lines that stand out of the column profile (scratches), specks on single frames only (dirt).
+
+    compensated: also 'dirtCompensated', the specks against motion compensated neighbours on every sample (needs mvtools).
+    Motion does not count there, so the value follows what a spot filter removes.'''
     if not _has('akarin', 'Expr'):
         return _unavailable('scratchesDirt', 'akarin')
     clip = _prepare(clip)
@@ -1515,11 +1530,17 @@ def detect_scratches_dirt(clip: vs.VideoNode, frames: Optional[Sequence[int]] = 
                                  [n for n, h in zip(picked, dirt_hits) if h], value,
                                  'single-frame specks in %d of %d samples' % (sum(dirt_hits), len(picked)),
                                  fix={'kind': 'despot', 'args': {}}))
+    measures = {'dirtSpecks': round(statistics.mean(v['DAverage'] for v in measured) * 1e4, 4) if measured else None,
+                'scratchColumns': round(statistics.mean(v['SAverage'] * y.width for v in measured), 3) if measured else None}
+    if compensated and _has('mv', 'Super'):
+        every = _frames(clip, frames, samples, skip)
+        moved = core.std.PlaneStats(_splice(_compensated_specks(_gray8(y_full)), every), prop='M')
+        shares = [v['MAverage'] for v in _collect(len(every), [(moved, ['MAverage'])], progress, 'scratchesDirt') if v]
+        measures['dirtCompensated'] = round(statistics.mean(shares) * 1e4, 4) if shares else None
     return _result('scratchesDirt', frames=len(measured), findings=findings,
                    median={'columns': round(statistics.median(v['SAverage'] * y.width for v in measured), 3) if measured else None,
                            'specks': round(statistics.median(v['DAverage'] for v in measured), 7) if measured else None},
-                   measures={'dirtSpecks': round(statistics.mean(v['DAverage'] for v in measured) * 1e4, 4) if measured else None,
-                             'scratchColumns': round(statistics.mean(v['SAverage'] * y.width for v in measured), 3) if measured else None})
+                   measures=measures)
 
 
 # ---------------------------------------------------------------- s: horizontal luma lines
@@ -2247,7 +2268,7 @@ def quality_guard(result: vs.VideoNode, original: vs.VideoNode, frames: Sequence
 
 TEXTURED_EDGE = 0.08
 FLAT_EDGE = 0.03
-TUNE_METRICS = ('ssimulacra2', 'detail', 'fine', 'flat', 'textured', 'temporal', 'shift', 'blockStep', 'chromaDetail', 'chromaChange', 'overshoot', 'flicker')
+TUNE_METRICS = ('ssimulacra2', 'detail', 'fine', 'flat', 'textured', 'temporal', 'shift', 'blockStep', 'chromaDetail', 'chromaChange', 'overshoot', 'flicker', 'collateral')
 CHROMA_EDGE = 0.04
 
 
@@ -2315,6 +2336,8 @@ def tune_metrics(result: vs.VideoNode, reference: vs.VideoNode, frames: Sequence
         (8 bit) - the halos a sharpener adds.
     flicker: how far the mean luma of a frame of the result stands off the mean of its two neighbours (8 bit) - the
         brightness that jumps from frame to frame; the input against itself gives the value before.
+    collateral: mean change (8 bit) away from the specks of the input (its motion compensated specks, widened by
+        three pixels) - what a spot filter changes besides the spots; needs mvtools.
     crop (left, top, right, bottom): lines left out of the comparison, each side rounded up to an even count - the
         edge lines a border filter is meant to change.
     '''
@@ -2369,6 +2392,12 @@ def tune_metrics(result: vs.VideoNode, reference: vs.VideoNode, frames: Sequence
     if 'flicker' in wanted:
         for key, clip in (('Lp', _prev(after_full)), ('Lc', after_full), ('Ln', _next(after_full))):
             stats.append((core.std.PlaneStats(_splice(clip, frames), prop=key), [key + 'Average']))
+    if 'collateral' in wanted and _has('mv', 'Super'):
+        near = core.std.Maximum(core.std.Maximum(core.std.Maximum(_compensated_specks(_gray8(before_full)))))
+        away = core.std.Expr(_splice(near, frames), 'x 0 = 1 0 ?', format=before.format.id)
+        stats += _masked(core.std.Expr([after, before], 'x y - abs'), away, 'Ka')
+    elif 'collateral' in wanted:
+        notes.append('collateral: missing plugin mvtools')
     if 'overshoot' in wanted:
         highest = core.std.Maximum(core.std.Maximum(before))
         lowest = core.std.Minimum(core.std.Minimum(before))
@@ -2391,6 +2420,8 @@ def tune_metrics(result: vs.VideoNode, reference: vs.VideoNode, frames: Sequence
         found['detail'] = _ratio(values, 'Da', 'Db')
     if 'fine' in wanted:
         found['fine'] = _ratio(values, 'Fa', 'Fb')
+    if 'collateral' in wanted and _has('mv', 'Super'):
+        found['collateral'] = changed('Ka')
     if 'flat' in wanted:
         found['flat'] = changed('Cf')
     if 'textured' in wanted:
