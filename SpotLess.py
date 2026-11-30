@@ -400,18 +400,17 @@ def _restore_grain(filtered: vs.VideoNode,
     Blends original film grain from source back into the cleaned filtered clip.
 
     The algorithm:
-      diff = MakeDiff(source, filtered)          # per-pixel difference
-      abs_diff = abs(diff - mid)
-      # soft-limit: restore grain proportionally, fade where diff is large
-      clamped = min(abs_diff, str1) - max(0, str2 - abs_diff), clamped >= 0
-      weight  = sign(diff - mid)  i.e. (diff-mid) / max(abs(diff-mid), 1)
-      grain_diff = clamped * weight + mid
-      result = AddDiff(filtered_luma, grain_diff)
+      d = MakeDiff(source, filtered) - mid       # per-pixel difference
+      weight = clamp((str2 - abs(d)) / (str2 - str1), 0, 1)
+      result = AddDiff(filtered_luma, d * weight + mid)
 
-    val1 (str1): upper threshold – grain stronger than this is fully restored.
+    Small differences (grain) come back fully, large ones (removed spots) stay
+    removed, with a linear fade in between.
+
+    val1 (str1): differences up to this are fully restored.
                  Range 1–50, default 10.
-    val2 (str2): lower threshold – grain weaker than this is suppressed.
-                 Range 1–50, default 20. Must be >= val1 for sensible results.
+    val2 (str2): differences from this on are not restored.
+                 Range 1–50, default 20. If val2 <= val1, the cut is hard at val1.
     """
     bits = source.format.bits_per_sample
     mid  = 1 << (bits - 1)
@@ -428,13 +427,15 @@ def _restore_grain(filtered: vs.VideoNode,
     # diff = source - filtered, stored with mid offset (MakeDiff convention)
     diff = _makediff(src_luma, flt_luma)
 
+    if str2 > str1:
+        weight = f'{str2} swap - {str2 - str1} / 0 max 1 min '  # fade from 1 at str1 to 0 at str2
+    else:
+        weight = f'{str1} <= 1 0 ? '                            # hard cut at str1
     expr = (
         f'x {mid} - '                              # d = diff - mid
         f'dup abs '                                # abs_d  (stack: d abs_d)
-        f'dup {str1} min '                         # min(abs_d, str1)
-        f'swap {str2} swap - 0 max - '             # - max(str2 - abs_d, 0)
-        f'0 max '                                  # clamp clamped >= 0
-        f'swap dup abs 1 max / * '                 # * weight = d / max(abs_d,1)
+        f'{weight}'                                # weight (stack: d weight)
+        f'* '                                      # d * weight
         f'{mid} + 0 max {peak} min'                # + mid, clamp to valid range
     )
     grain_diff  = _expr1(diff, expr, tools=tools)
@@ -719,8 +720,8 @@ tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
     dark2_brt_limit Secondary dark-mask brightness limit (0.3–dark2_brt). Default 0.85 (= dark2_brt, no limit step); above dark2_brt the secondary dark mask stays empty.
     slog            Auto-level for mask generation (S-Log / washed-out).
     rgr             Restore film grain after cleaning. Default False.
-    rgr1            Grain restoration upper difference threshold (1–50, 8-bit scale). Default 10.
-    rgr2            Grain restoration lower difference threshold (1–50, 8-bit scale). Default 20.
+    rgr1            Grain restoration: differences up to this are fully restored (1–50, 8-bit scale). Default 10.
+    rgr2            Grain restoration: differences from this on are not restored (1–50, 8-bit scale). Default 20.
     luma_brt        Brightness ratio for the main luma restore mask (1.01–1.5).
                     Default 1.1. Lower (e.g. 1.02) to restore bright fast-moving
                     objects like a white tennis ball that SpotLess removes.
