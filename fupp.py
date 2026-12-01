@@ -240,6 +240,15 @@ class _Motion:
         return masks.expr(parts, f'x y min {thr} > {masks.peak} 0 ?', format=masks.gray).std.Minimum()
 
 
+def _deblock(clip: vs.VideoNode, quant: int, aoffset: int, boffset: int) -> vs.VideoNode:
+    '''Deblock on a copy padded to mod 8 by repeating the right and bottom edge, cropped back afterwards.'''
+    pw, ph = -clip.width % 8, -clip.height % 8
+    padded = core.resize.Point(clip, clip.width + pw, clip.height + ph, src_width=clip.width + pw,
+                               src_height=clip.height + ph) if pw or ph else clip
+    deblocked = core.deblock.Deblock(padded, quant=quant, aoffset=aoffset, boffset=boffset)
+    return core.std.Crop(deblocked, right=pw, bottom=ph) if pw or ph else deblocked
+
+
 def _edge_mask(clip: vs.VideoNode, masks: _Masks, mode: int, e_thr: int) -> vs.VideoNode:
     '''Dark edges: pixels darker than their 5x5 blur by more than e_thr-128; mode 2 adds weaker edges in dark areas.'''
     y = _luma(clip)
@@ -388,8 +397,6 @@ def HybridFuPP(input: vs.VideoNode, width: Optional[int] = None, height: Optiona
         raise vs.Error('HybridFuPP: source width and height must be mod 2, crop if necessary')
     if width % 8 or height % 8:
         raise vs.Error('HybridFuPP: output width and height must be mod 8')
-    if p['Deblock'] and (swidth % 8 or sheight % 8):
-        raise vs.Error('HybridFuPP: source width and height must be mod 8 for deblocking')
     if p['Bl_Size'] not in (4, 8, 16):
         raise vs.Error('HybridFuPP: Bl_Size must be 4, 8 or 16')
     if p['D_Mode'] not in (1, 2, 3):
@@ -459,8 +466,7 @@ def HybridFuPP(input: vs.VideoNode, width: Optional[int] = None, height: Optiona
     db_d_only = p['Deblock'] and p['DB_D_Only']
 
     # Deblocking of the source, optionally only in moving or dark areas.
-    deblocked = core.deblock.Deblock(input, quant=p['DB_Q'], aoffset=p['DB_Off_a'], boffset=p['DB_Off_b']) \
-        if p['Deblock'] else input
+    deblocked = _deblock(input, p['DB_Q'], p['DB_Off_a'], p['DB_Off_b']) if p['Deblock'] else input
     basic = resize(deblocked, width, height, p['ME_Resizer'])
     # only fetched when motion is used: a tools['mv'] choice that is not loaded raises in get_mv()
     mv = get_mv(tools) if m_process or db_m_only or n2_mdegrain else None
@@ -532,7 +538,7 @@ def HybridFuPP(input: vs.VideoNode, width: Optional[int] = None, height: Optiona
     if m_process and p['MP_Mode'] == 2:
         blurred = m_chain(denoised) if m_chain is not None else denoised
         if db_m_only:
-            blurred = core.deblock.Deblock(blurred, quant=p['DB_Q'], aoffset=p['DB_Off_a'], boffset=p['DB_Off_b'])
+            blurred = _deblock(blurred, p['DB_Q'], p['DB_Off_a'], p['DB_Off_b'])
         final = core.std.MaskedMerge(final, blurred, motion_mask, first_plane=True)
     elif m_process and p['MP_Mode'] == 1:
         final = core.std.MaskedMerge(final, clip, motion_mask, first_plane=True)
