@@ -20,7 +20,7 @@ import vapoursynth as vs
 
 core = vs.core
 
-VERSION = '1.12'
+VERSION = '1.13'
 PREFIX = 'DETECT '
 PROGRESS_INTERVAL = 0.5
 
@@ -2057,10 +2057,25 @@ def _interlaced(scantype: Optional[str]) -> bool:
     return scantype in ('tff', 'bff')
 
 
+def _deinterlaced(clip: vs.VideoNode, scantype: Optional[str]) -> vs.VideoNode:
+    '''Same-rate deinterlace for the checks that need whole pictures: Bwdif with nnedi3 for the spatial part, else the first field resized.'''
+    tff = scantype != 'bff'
+    clip = core.std.SetFieldBased(clip, 2 if tff else 1)
+    if hasattr(core, 'bwdif'):
+        edeint = core.znedi3.nnedi3(clip, field=1 if tff else 0) if hasattr(core, 'znedi3') else None
+        result = core.bwdif.Bwdif(clip, field=1 if tff else 0, edeint=edeint)
+    else:
+        result = core.resize.Bob(clip, tff=tff)[::2]
+    return core.std.SetFieldBased(result, 0)
+
+
 # ---------------------------------------------------------------- all checks
 
 # checks that only look at single frames: they share one node of the sample frames
 SPATIAL = ('d', 'a', 'g', 'h', 'b', 'c', 'l', 'm', 's', 't', 'u', 'w', 'x', 'y', 'z')
+
+# checks that read the fields themselves or the frames as stored; the others measure an interlaced clip deinterlaced
+FIELD_CHECKS = ('d', 'g', 'e', 'i', 'o', 'h', 'n', 'j', 'r', 's', 'v', 'x', 'y', 'comets', 'fieldOrder')
 
 
 def _sample_clip(clip: vs.VideoNode, picked: Sequence[int]) -> vs.VideoNode:
@@ -2106,20 +2121,38 @@ def detect_issues(clip: vs.VideoNode, checks: Optional[Sequence[str]] = None, fr
     keys = [key for key, _ in wanted]
     sampled = _sample_clip(clip, picked) if sum(1 for k in keys if k in SPATIAL) > 1 else None
     indices = list(range(len(picked)))
+    views: Dict[bool, Tuple[vs.VideoNode, Optional[vs.VideoNode]]] = {False: (clip, sampled)}
+
+    def deinterlaced(key: str) -> bool:
+        return key not in FIELD_CHECKS and _interlaced(scantype)
+
+    def view(key: str) -> Tuple[vs.VideoNode, Optional[vs.VideoNode]]:
+        # an interlaced clip is deinterlaced once, for the first check that needs whole pictures
+        if not deinterlaced(key):
+            return views[False]
+        if True not in views:
+            whole = _deinterlaced(clip, scantype)
+            views[True] = (whole, _sample_clip(whole, picked) if sampled is not None else None)
+        return views[True]
 
     def run(key: str, name: str, function: Callable[..., Dict[str, Any]], **kwargs: Any) -> Dict[str, Any]:
         kwargs.update(params.get(key, {}))
         kwargs.update(params.get(name, {}))
-        shared = sampled is not None and key in SPATIAL and kwargs.get('frames') == picked
+        whole, shared_clip = view(key)
+        if deinterlaced(key):
+            kwargs.pop('exclude', None)
+        shared = shared_clip is not None and key in SPATIAL and kwargs.get('frames') == picked
         try:
             if shared:
                 kwargs['frames'] = indices
                 if 'exclude' in kwargs:
                     position = {n: i for i, n in enumerate(picked)}
                     kwargs['exclude'] = [position[n] for n in kwargs['exclude'] if n in position]
-                result = _remap(function(sampled, progress=progress, **kwargs), picked, clip.num_frames)
+                result = _remap(function(shared_clip, progress=progress, **kwargs), picked, clip.num_frames)
             else:
-                result = function(clip, progress=progress, **kwargs)
+                result = function(whole, progress=progress, **kwargs)
+            if deinterlaced(key):
+                result['deinterlaced'] = True
         except Exception as error:
             text = str(error).strip().splitlines()
             result = _result(name, 'failed', text[-1] if text else type(error).__name__)
@@ -2177,7 +2210,7 @@ def detect_issues(clip: vs.VideoNode, checks: Optional[Sequence[str]] = None, fr
                 order = int(_props(clip).get('_FieldBased', 2))
                 scantype = 'bff' if order == 1 else 'tff'
         elif key == 'f':
-            run(key, name, scan_blocking, frames=_without(picked, combed), crop=crop)
+            run(key, name, scan_blocking, frames=picked if deinterlaced(key) else _without(picked, combed), crop=crop)
         elif key == 'b':
             run(key, name, detect_banding, **sample_args)
         elif key == 'c':
