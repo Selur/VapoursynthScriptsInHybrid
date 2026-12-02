@@ -20,7 +20,7 @@ import vapoursynth as vs
 
 core = vs.core
 
-VERSION = '1.13'
+VERSION = '1.14'
 PREFIX = 'DETECT '
 PROGRESS_INTERVAL = 0.5
 
@@ -33,7 +33,8 @@ DIRTY_SHARE = 0.80
 DIRTY_PERSISTENCE = 0.75
 CAMBI_THRESHOLD = 5.0
 HDR_THRESHOLD = 5.0
-BLOCK_RATIO = 1.3
+BLOCK_CONTRAST = 1.3
+BLOCK_SHARE = 0.3
 LEVEL_SHARE = 0.001
 SMALL_WIDTH = 256
 SMALL_HEIGHT = 144
@@ -797,110 +798,114 @@ def detect_flicker(clip: vs.VideoNode, scan: Optional[Dict[str, Any]] = None, am
 
 # ---------------------------------------------------------------- f: blocking
 
-def _block_exprs(direction: str, offset: int, flat: float, period: int = 8) -> Tuple[str, str, str, str]:
-    pos, nb, back, ahead = ('X', 'x[1,0]', 'x[-1,0]', 'x[2,0]') if direction == 'h' else ('Y', 'x[0,1]', 'x[0,-1]', 'x[0,2]')
-    flat_sides = 'x %s - abs %g < %s %s - abs %g < and' % (back, flat, ahead, nb, flat)
-
-    def at(slot: int) -> Tuple[str, str]:
-        where = '%s %d + %d - %d %% %d =' % (pos, period, offset, period, slot)
-        value = '%s %s %s x - abs 0 ? 0 ?' % (where, flat_sides, nb)
-        count = '%s %s 1 0 ? 0 ?' % (where, flat_sides)
-        return value, count
-
-    boundary, boundary_count = at(period - 1)
-    inner, inner_count = at(period // 2 - 1)
-    return boundary, boundary_count, inner, inner_count
+def _renamed(clip: vs.VideoNode, names: Dict[str, str]) -> vs.VideoNode:
+    '''The frames of clip with the properties renamed old -> new (several BlockDetect calls write the same names).'''
+    def rename(n: int, f: vs.VideoFrame) -> vs.VideoFrame:
+        out = f.copy()
+        for old, new in names.items():
+            if old in f.props:
+                out.props[new] = f.props[old]
+        return out
+    return core.std.ModifyFrame(clip, clip, rename)
 
 
-def _block_ratio(v: Dict[str, float], key: str) -> Optional[float]:
-    get = lambda suffix: v[key + suffix + 'Average']
-    if get('bc') < 1e-4 or get('ic') < 1e-4:
-        return None
-    return (get('b') / get('bc')) / max(get('i') / get('ic'), 1e-6)
+def _block_node(y: vs.VideoNode, key: str, **args: Any) -> Tuple[vs.VideoNode, List[str]]:
+    '''BlockDetect with offset search on a gray clip; properties prefixed with key.'''
+    names = {'%s_%s' % (stem, d): '%s%s_%s' % (key, stem, d)
+             for d in 'hv' for stem in ('blockiness_y', 'block_period_y', 'block_offset_y', 'block_contrast_y')}
+    return _renamed(core.blockdetect.BlockDetect(y, offsets=True, **args), names), list(names.values())
 
 
-def _block_stats(y: vs.VideoNode, direction: str, offset: int, flat: float, key: str) -> List[Tuple[vs.VideoNode, List[str]]]:
-    stats = []
-    for suffix, expr in zip(('b', 'bc', 'i', 'ic'), _block_exprs(direction, offset, flat)):
-        name = key + suffix
-        stats.append((core.std.PlaneStats(core.akarin.Expr(y, expr), prop=name), [name + 'Average']))
-    return stats
+def _block_grid(v: Dict[str, float], key: str, d: str) -> Tuple[float, int, int, float]:
+    '''Ratio, period, offset and contrast of the best grid of direction d.'''
+    get = lambda stem: v[key + stem + '_' + d]
+    return get('blockiness_y'), int(get('block_period_y')), int(get('block_offset_y')), get('block_contrast_y')
+
+
+def _mode(values: Sequence[int]) -> int:
+    values = list(values)
+    return max(sorted(set(values)), key=values.count)
 
 
 def scan_blocking(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, samples: int = 120, skip: float = 0.03,
-                  crop: Optional[Sequence[int]] = None, full: bool = False, ratio: float = BLOCK_RATIO,
+                  crop: Optional[Sequence[int]] = None, full: bool = False, contrast: float = BLOCK_CONTRAST,
                   progress: Progress = None) -> Dict[str, Any]:
-    '''8x8 block edges in flat areas (grid ratio and its offset), strength from AutoDeblock-style tiers.'''
-    if not _has('akarin', 'Expr'):
-        return _unavailable('blocking', 'akarin')
+    '''Block grid in the luma via blockdetect.BlockDetect, strength from AutoDeblock-style tiers; offset: borders at x % 8 == (7 + offset) % 8.'''
+    if not _has('blockdetect', 'BlockDetect'):
+        return _unavailable('blocking', 'blockdetect')
     clip = _prepare(clip)
     picked = list(range(clip.num_frames)) if full else _frames(clip, frames, samples, skip)
+    luma = clip if clip.format.color_family == vs.GRAY else core.std.ShufflePlanes(clip, 0, vs.GRAY)
+    y = _splice(_crop(luma, crop), picked)
+    stats = [_block_node(y, 'G', mode=1, period_min=8, period_max=8),
+             _block_node(y, 'O', mode=0, period_min=8, period_max=8),
+             _block_node(y, 'A', mode=0, period_min=3, period_max=24)]
     y_full = _crop(_raw(clip), crop)
-    y = _splice(y_full, picked)
-    flat = _unit(3, clip)
-    probe = list(range(0, len(picked), max(1, len(picked) // 12)))[:12]
-    y_probe = _splice(y, probe)
-    stats: List[Tuple[vs.VideoNode, List[str]]] = []
-    for direction in ('h', 'v'):
-        for offset in range(8):
-            stats.extend(_block_stats(y_probe, direction, offset, flat, 'P%s%d' % (direction, offset)))
-    probe_values = [v for v in _collect(len(probe), stats) if v]
-    offsets: Dict[str, int] = {}
-    contrast: Dict[str, float] = {}
-    for direction in ('h', 'v'):
-        medians = []
-        for offset in range(8):
-            ratios = [r for r in (_block_ratio(v, 'P%s%d' % (direction, offset)) for v in probe_values) if r]
-            medians.append(statistics.median(ratios) if ratios else 0.0)
-        best = max(range(8), key=lambda o: medians[o])
-        others = sorted(medians[o] for o in range(8) if o != best)
-        offsets[direction] = best
-        contrast[direction] = medians[best] / max(others[len(others) // 2], 1e-6) if others else 1.0
-    stats = []
-    for direction in ('h', 'v'):
-        stats.extend(_block_stats(y, direction, offsets[direction], flat, 'B' + direction))
     edges = core.std.Prewitt(y_full)
     edges = core.std.Expr(edges, 'x %g >= 1 x ?' % _unit(24, clip))
     smoothed = core.std.Median(core.std.Median(edges))
     stats.append((core.std.PlaneStats(_splice(edges, picked), _splice(smoothed, picked), prop='AO'), ['AODiff']))
-    stats.append((core.std.PlaneStats(y, _splice(_next(y_full), picked), prop='AN'), ['ANDiff']))
+    stats.append((core.std.PlaneStats(_splice(y_full, picked), _splice(_next(y_full), picked), prop='AN'), ['ANDiff']))
     values = _collect(len(picked), stats, progress, 'blocking')
     tiers = ('none', 'weak', 'medium', 'strong')
-    blocky: List[bool] = []
-    frame_tiers: List[int] = []
-    measured: List[float] = []
-    for v in values:
-        if not v:
-            blocky.append(False)
-            frame_tiers.append(0)
-            continue
-        r = max(_block_ratio(v, 'Bh') or 0.0, _block_ratio(v, 'Bv') or 0.0)
-        measured.append(r)
+    measured = [(n, v) for n, v in zip(picked, values) if v]
+    blocky = {n: max(_block_grid(v, 'G', 'h')[3], _block_grid(v, 'G', 'v')[3]) >= contrast for n, v in measured}
+    frame_tiers: Dict[int, int] = {}
+    for n, v in measured:
         orig, nxt = v['AODiff'] * 255, v['ANDiff'] * 255
-        tier = 3 if orig > 8 and nxt > 11 else 2 if orig > 4 and nxt > 7 else 1 if orig > 3 and nxt > 2 else 0
-        frame_tiers.append(tier)
-        blocky.append(r >= ratio)
+        frame_tiers[n] = 3 if orig > 8 and nxt > 11 else 2 if orig > 4 and nxt > 7 else 1 if orig > 3 and nxt > 2 else 0
+    ratios = {n: max(_block_grid(v, 'G', 'h')[0], _block_grid(v, 'G', 'v')[0]) for n, v in measured}
+    contrasts = [max(_block_grid(v, 'G', 'h')[3], _block_grid(v, 'G', 'v')[3]) for _, v in measured]
+    grid_contrast = statistics.median(contrasts) if contrasts else 0.0
+    count = sum(blocky.values())
+    grid8 = count >= max(2, len(picked) * BLOCK_SHARE) and grid_contrast >= contrast
+    period, hits, offsets = 0, {}, {'h': 0, 'v': 0}
+    if grid8:
+        period, hits = 8, blocky
+        basis = [v for n, v in measured if blocky[n]]
+        offsets = {d: (-_mode(_block_grid(v, 'O', d)[2] for v in basis)) % 8 for d in 'hv'}
+    elif measured:
+        ph, pv = (_mode(_block_grid(v, 'A', d)[1] for _, v in measured) for d in 'hv')
+        ch, cv = (statistics.median(_block_grid(v, 'A', d)[3] for _, v in measured) for d in 'hv')
+        if ph and pv and (ph % pv == 0 or pv % ph == 0) and min(ch, cv) >= contrast:
+            period = max(ph, pv)
+
+            def on_grid(v: Dict[str, float]) -> bool:
+                found = [_block_grid(v, 'A', d) for d in 'hv']
+                return all(p and period % p == 0 and c >= contrast for _, p, _, c in found)
+
+            hits = {n: on_grid(v) for n, v in measured}
+            basis = [v for n, v in measured if hits[n]] or [v for _, v in measured]
+            offsets = {d: (-_mode(_block_grid(v, 'A', d)[2] for v in basis)) % 8 for d in 'hv'}
     findings: List[Dict[str, Any]] = []
-    count = sum(blocky)
-    grid = max(contrast.values()) >= 1.1
-    if count >= max(2, len(picked) * 0.3) and grid:
-        hit_tiers = [t for t, b in zip(frame_tiers, blocky) if b and t]
+    count = sum(hits.values())
+    if period and count >= max(2, len(picked) * BLOCK_SHARE):
+        hit_tiers = [frame_tiers[n] for n, h in hits.items() if h and frame_tiers[n]]
         tier = max(set(hit_tiers), key=hit_tiers.count) if hit_tiers else 1
-        value = statistics.median([r for r, b in zip(measured, blocky) if b]) if measured else 0.0
+        value = statistics.median([ratios[n] for n, h in hits.items() if h])
+        flags = [hits.get(n, False) for n in picked]
+        examples = [n for n in picked if hits.get(n)]
+        if period % 8 == 0:
+            evidence = 'block edges %.2f x stronger than inside the blocks in %d of %d samples, %d pixel grid, offset %s' % (
+                value, count, len(picked), period, offsets)
+            fix: Optional[Dict[str, Any]] = {'kind': 'deblock', 'args': {'tier': tiers[tier], 'period': period}}
+        else:
+            evidence = 'block grid of %d pixels in %d of %d samples: source was resized after encoding' % (
+                period, count, len(picked))
+            fix = None
         findings.append(_finding('blocking', min(0.9, 0.3 + 0.2 * tier + count / len(picked) * 0.2),
-                                 _runs(picked, blocky, clip.num_frames), [n for n, b in zip(picked, blocky) if b], value,
-                                 'block edges %.2f x stronger than inside the blocks in %d of %d samples, grid offset %s' %
-                                 (value, count, len(picked), offsets), offset=offsets, tier=tiers[tier],
-                                 fix={'kind': 'deblock', 'args': {'tier': tiers[tier]}}))
+                                 _runs(picked, flags, clip.num_frames), examples, value, evidence, fix=fix,
+                                 offset=offsets, period=period, tier=tiers[tier]))
     else:
-        loud = [n for n, t in zip(picked, frame_tiers) if t >= 2]
+        loud = [n for n in picked if frame_tiers.get(n, 0) >= 2]
         if len(loud) >= len(picked) * 0.5:
-            findings.append(_finding('fineDetailOrNoise', 0.15, _runs(picked, [t >= 2 for t in frame_tiers], clip.num_frames),
+            findings.append(_finding('fineDetailOrNoise', 0.15,
+                                     _runs(picked, [frame_tiers.get(n, 0) >= 2 for n in picked], clip.num_frames),
                                      loud, len(loud) / len(picked),
                                      'strong thin structures without a block grid in %d of %d samples' % (len(loud), len(picked))))
-    median = round(statistics.median(measured), 3) if measured else None
-    return _result('blocking', frames=len(picked), findings=findings, offset=offsets, median=median,
-                   measures={'blockRatio': median})
+    median = round(statistics.median(ratios.values()), 3) if ratios else None
+    return _result('blocking', frames=len(picked), findings=findings, offset=offsets, period=period, median=median,
+                   measures={'blockRatio': median, 'blockContrast': round(grid_contrast, 3)})
 
 
 # ---------------------------------------------------------------- b: banding
