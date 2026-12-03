@@ -87,7 +87,10 @@ def _placebodeband(clip, tools, device):
     arguments = {'planes': 1 | 2 | 4} if value == 'placebo' else {'planes': [0, 1, 2]}
     if value != 'placebo' and device is not None:
         arguments['device_id'] = device
-    return getattr(core, value).Deband(clip, iterations=2, threshold=4.0, radius=16.0, grain=0.0, **arguments)
+    # vsfeel rejects 8 bit; Hybrid's PlaceboDeband converts to 16 bit for it like this and downloads its GPU frames
+    if value == 'vsfeel' and clip.format.bits_per_sample != 16:
+        clip = core.resize.Point(clip, format=clip.format.replace(bits_per_sample=16))
+    return helpers.gpu_download(value, getattr(core, value).Deband(clip, iterations=2, threshold=4.0, radius=16.0, grain=0.0, **arguments))
 
 
 def _rg(clip, tools, device):
