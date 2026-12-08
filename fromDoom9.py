@@ -49,8 +49,9 @@ def _destripe_std_median(diff: vs.VideoNode, pattern: list, partial_expr) -> vs.
 
 
 def DeStripe(clip: vs.VideoNode, rad: int=2, offset: int=0, thr: int=256, vertical: bool = False, hvmode: str='v', tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
-    if (rad < 1) or (rad > 5):
-        raise vs.Error('rad not valid (range: 1-5)')
+    # std.Convolution in mode 'h'/'v' takes at most 25 taps, so 2 * rad + 1 <= 25
+    if (rad < 1) or (rad > 12):
+        raise vs.Error('rad not valid (range: 1-12)')
     if (offset < 0) or (offset > (rad-1)):
         raise vs.Error('offset not valid (range: 0-(rad-1))')
     if (hvmode != 'v' and hvmode != 'h'):
@@ -65,15 +66,10 @@ def DeStripe(clip: vs.VideoNode, rad: int=2, offset: int=0, thr: int=256, vertic
     if vertical:
         clip = core.std.Transpose(clip)
 
-    MAP = {
-        1: ([1,1,1],),
-        2: ([1,1,1,1,1], [1,0,1,0,1]),
-        3: ([1,1,1,1,1,1,1], [1,1,0,1,0,1,1], [1,0,0,1,0,0,1]),
-        4: ([1,1,1,1,1,1,1,1,1], [1,1,1,0,1,0,1,1,1], [1,1,0,0,1,0,0,1,1], [1,0,0,0,1,0,0,0,1]),
-        5: ([1,1,1,1,1,1,1,1,1,1,1], [1,1,1,1,0,1,0,1,1,1,1], [1,1,1,0,0,1,0,0,1,1,1], [1,1,0,0,0,1,0,0,0,1,1], [1,0,0,0,0,1,0,0,0,0,1])
-    }
+    # Kernel taps -rad..rad, with the taps at distance 1..offset from the centre left out
+    kernel = [0 if 1 <= abs(i) <= offset else 1 for i in range(-rad, rad + 1)]
 
-    blurred = clip.std.Convolution(matrix=MAP[rad][offset], mode=hvmode, planes=[0])
+    blurred = clip.std.Convolution(matrix=kernel, mode=hvmode, planes=[0])
     diff = core.std.MakeDiff(clip, blurred)
 
     soft_s = repr(soft)
@@ -86,11 +82,8 @@ def DeStripe(clip: vs.VideoNode, rad: int=2, offset: int=0, thr: int=256, vertic
         f"{mid_s} + "
     )
 
-    matrix_length = len(MAP[rad][offset])
-    start = offset * 2 + 1
-    pattern = [(0,0), (0,1), (0,-1), (0,2), (0,-2), (0,3), (0,-3), (0,4), (0,-4), (0,5), (0,-5)]
-    pattern = pattern[0:matrix_length]
-    pattern = [(0,0)] + pattern[start:]
+    # Median over the centre and the neighbours at distance offset+1..rad on both sides
+    pattern = [(0,0)] + [(0, sign * d) for d in range(offset + 1, rad + 1) for sign in (1, -1)]
 
     if hvmode == 'h':
         pattern = [tuple(reversed(pair)) for pair in pattern]
