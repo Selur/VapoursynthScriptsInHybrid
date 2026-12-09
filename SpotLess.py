@@ -1,7 +1,7 @@
 from __future__ import annotations
 import vapoursynth as vs
 core = vs.core
-from misc import get_mv
+from misc import get_mv, SCDetect
 from helpers import GetPlane, get_expr, tool_function
 
 """
@@ -454,6 +454,69 @@ def _restore_grain(filtered: vs.VideoNode,
 # SpotLess
 # ---------------------------------------------------------------------------
 
+def _shift_clip(clip: vs.VideoNode, k: int) -> vs.VideoNode:
+    """Frame n of the result is frame n+k of clip, clamped to the clip range."""
+    n = clip.num_frames
+    k = max(-(n - 1), min(n - 1, k))
+    if k > 0:
+        return clip[k:] + clip[-1] * k
+    if k < 0:
+        return clip[0] * (-k) + clip[:n + k]
+    return clip
+
+
+def _scene_distances(scenes: vs.VideoNode, radT: int, first: int, last: int) -> vs.VideoNode:
+    """Store the distance (< radT) to the first/last frame of the scene in _SpotLessSceneP/Q, -1 = farther; frames outside first..last count as no cut."""
+    back = [_shift_clip(scenes, -k) for k in range(radT)]
+    fwd  = [_shift_clip(scenes, k) for k in range(1, radT)]
+
+    def _props(n: int, f: Any) -> vs.VideoFrame:
+        f = f if isinstance(f, list) else [f]
+        p = q = -1
+        for k in range(radT):
+            m = n - k
+            if m <= first:
+                break
+            if f[k].props.get('_SceneChangePrev', 0):
+                p = k
+                break
+        for k in range(radT):
+            m = n + k
+            if m >= last:
+                break
+            if (f[0] if k == 0 else f[radT + k - 1]).props.get('_SceneChangeNext', 0):
+                q = k
+                break
+        out = f[0].copy()
+        out.props['_SpotLessSceneP'] = p
+        out.props['_SpotLessSceneQ'] = q
+        return out
+
+    return core.std.ModifyFrame(scenes, back + fwd, _props)
+
+
+def _reflect_offset(o: int, p: int, q: int) -> int:
+    """Fold temporal offset o into the scene window [-p, q] (-1 = no limit) by mirroring at its edges."""
+    lo = -p if p >= 0 else None
+    hi = q if q >= 0 else None
+    if lo is not None and hi is not None and lo == hi:
+        return 0
+    while True:
+        if lo is not None and o < lo:
+            o = 2 * lo - o
+        elif hi is not None and o > hi:
+            o = 2 * hi - o
+        else:
+            return o
+
+
+def _scene_mirrored(cand: Dict[int, vs.VideoNode], o: int, dist: vs.VideoNode) -> vs.VideoNode:
+    """Neighbour at offset o, replaced by its mirror image inside the scene when o crosses a scene change."""
+    def _pick(n: int, f: vs.VideoFrame) -> vs.VideoNode:
+        return cand[_reflect_offset(o, f.props['_SpotLessSceneP'], f.props['_SpotLessSceneQ'])]
+    return core.std.FrameEval(cand[o], _pick, prop_src=dist)
+
+
 def SpotLess(
     clip: vs.VideoNode,
     radT: int = 1,
@@ -478,6 +541,10 @@ def SpotLess(
     ref: vs.VideoNode = None,
     mStart: bool = False,
     mEnd: bool = False,
+    mScenes: bool = False,
+    scThresh: float = 0.1,
+    scd_thscd1: float = 400.0,
+    scd_thscd2: float = 130.0,
     iterations: int = 1,
     fasthbd: bool = False,
     debugmask: bool = False,
@@ -509,6 +576,11 @@ tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
         ref:        Optional reference clip for mv.Super.
         mStart:     Mirror-pad beginning of clip.
         mEnd:       Mirror-pad end of clip.
+        mScenes:    Mirror the temporal window at scene changes, so the first and last frames of a scene
+                    get neighbours from their own scene.
+        scThresh:   Scene change threshold for misc.SCDetect (0.0–1.0); 0 = use the
+                    _SceneChangePrev/_SceneChangeNext properties already on the clip.
+        scd_thscd1, scd_thscd2: SCDetect thresholds when tools['scd'] is 'mv'.
         iterations: Repeat the denoising chain N times.
         fasthbd:    Run the motion search on an 8-bit copy (faster for high bit depth, compensation stays at full depth).
         debugmask:  Return [input | denoised | diff] vertical stack.
@@ -542,6 +614,19 @@ tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
 
     S, A, R, C = MV.Super, MV.Analyse, MV.Recalculate, MV.Compensate
     fasthbd = fasthbd and clip.format.sample_type == vs.INTEGER and clip.format.bits_per_sample > 8
+
+    dist = None
+    if mScenes and clip.num_frames > 1:
+        if scThresh < 0 or scThresh > 1:
+            raise ValueError("scThresh must be 0.0–1.0")
+        scenes = SCDetect(clip, threshold=scThresh, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools) if scThresh > 0 else clip
+        first = radT if mStart else 0
+        last = first + clip.num_frames - 1
+        if mStart:
+            scenes = core.std.Reverse(core.std.Trim(scenes, 1, radT)) + scenes
+        if mEnd:
+            scenes = scenes + core.std.Reverse(core.std.Trim(scenes, scenes.num_frames - radT, scenes.num_frames - 1))
+        dist = _scene_distances(scenes, radT, first, last)
 
     if mStart or mEnd:
         head = core.std.Reverse(core.std.Trim(clip, 1, radT)) if mStart else None
@@ -593,6 +678,15 @@ tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
           thresh = thsad if d == 0 else thsad2
           bc.append(C(denoised, sup_render, bv[d], thsad=thresh))
           fc.append(C(denoised, sup_render, fv[d], thsad=thresh))
+
+        if dist is not None:
+            # isb=True vectors compensate the following frames, isb=False the preceding ones
+            cand = {0: denoised}
+            for d in range(radT):
+                cand[d + 1] = bc[d]
+                cand[-(d + 1)] = fc[d]
+            bc = [_scene_mirrored(cand, d + 1, dist) for d in range(radT)]
+            fc = [_scene_mirrored(cand, -(d + 1), dist) for d in range(radT)]
 
         ic = core.std.Interleave(bc + [denoised] + fc)
 
@@ -646,6 +740,10 @@ def SpotDelta(
     ref: Optional[vs.VideoNode] = None,# reference clip for mv.Super
     mStart: bool = False,              # mirror-pad clip start to reduce border artefacts
     mEnd: bool = False,                # mirror-pad clip end
+    mScenes: bool = False,             # mirror the temporal window at scene changes
+    scThresh: float = 0.1,             # scene change threshold, 0 = existing frame properties
+    scd_thscd1: float = 400.0,         # SCDetect with tools["scd"] = "mv": changed-block SAD
+    scd_thscd2: float = 130.0,         # SCDetect with tools["scd"] = "mv": share of changed blocks
     iterations: int = 1,              # repeat denoising chain N times
     fasthbd: bool = False,             # motion search on an 8-bit copy
 
@@ -708,6 +806,10 @@ tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
     ref             Optional external reference clip for mv.Super.
     mStart          Mirror-pad clip start to reduce border artefacts. Default False.
     mEnd            Mirror-pad clip end. Default False.
+    mScenes         Mirror the temporal window at scene changes. Default False.
+    scThresh        Scene change threshold (misc.SCDetect), 0 = use existing _SceneChangePrev/Next. Default 0.1.
+    scd_thscd1      SCDetect thscd1 when tools['scd'] is 'mv'. Default 400.
+    scd_thscd2      SCDetect thscd2 when tools['scd'] is 'mv'. Default 130.
     iterations      Repeat the SpotLess denoising chain N times. Default 1.
     fasthbd         Run the motion search on an 8-bit copy; faster for high bit depth. Default False.
     sharpen_it      Sharpen input before SpotLess (recommended). Default True.
@@ -782,7 +884,8 @@ tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
         rec=rec, rblksize=rblksize, roverlap=roverlap, rsearch=rsearch,
         truemotion=truemotion, rfilter=rfilter,
         blur=blur, smoother=smoother,
-        ref=ref, mStart=mStart, mEnd=mEnd, iterations=iterations, fasthbd=fasthbd,
+        ref=ref, mStart=mStart, mEnd=mEnd, mScenes=mScenes, scThresh=scThresh, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2,
+        iterations=iterations, fasthbd=fasthbd,
         tools=tools,
     )
 
