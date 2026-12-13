@@ -978,7 +978,7 @@ def BM3D(clip: vs.VideoNode, sigma: Union[float, Sequence[float]] = 5.0,
     profile*, block_size*, group_size*, bm_step*, ps_step*, th_mse* and hard_thr in bm3d and bm3dvk2 only, chroma (CBM3D, YUV444PS or RGB) in the BM3DCUDA ports,
     bm3dvk, vsfeel and vszip (CPU, vszip 24+; both RGB always with chroma), fast in bm3dcuda and bm3dhip, extractor_exp there and in bm3dvk and vsfeel,
     device in the GPU ports but bm3dvk.
-    bm3dvk2 (Vulkan, R81) takes Gray, luma only or RGB, not YUV with chroma.
+    bm3dvk2 (Vulkan, R82, 4.0+) takes Gray, RGB and YUV with sub-sampled chroma too (blocks matched on luma).
     '''
     fmt = clip.format
     if fmt.sample_type != vs.FLOAT or fmt.bits_per_sample != 32:
@@ -1029,22 +1029,21 @@ def BM3D(clip: vs.VideoNode, sigma: Union[float, Sequence[float]] = 5.0,
         sig = stage['sigma'][:planes]
         radius = stage['radius']
         if name == 'bm3dvk2':
-            if planes == 3 and not rgb:
-                raise vs.Error('bm3dvk2 takes Gray or RGB (opponent colour space) only, no YUV with chroma')
             options = {key: stage[key] for key in ('block_size', 'block_step', 'group_size', 'bm_range', 'bm_step', 'th_mse')
                        if stage[key] is not None}
             if radius > 0:
                 options.update({key: stage[key] for key in ('ps_num', 'ps_range', 'ps_step') if stage[key] is not None})
             if stage['hard_thr'] is not None and not is_final:
                 options['hard_thr'] = stage['hard_thr']
-            if planes == 1 and matrix_arg is not None:
+            opp = rgb and planes == 3
+            if matrix_arg is not None and not opp:
                 options['matrix'] = matrix_arg
             if ref is not None:
-                options['ref'] = core.bm3d.OPP2RGB(ref, sample=1) if planes == 3 else ref
-            source = core.bm3d.OPP2RGB(plane_clip, sample=1) if planes == 3 else plane_clip
+                options['ref'] = core.bm3d.OPP2RGB(ref, sample=1) if opp else ref
+            source = core.bm3d.OPP2RGB(plane_clip, sample=1) if opp else plane_clip
             out = core.bm3dvk2.BM3D(source, profile=stage['profile'], sigma=sig, radius=radius, **options)
             # bm3dvk2 converts RGB to the opponent colour space itself; back to OPP for the planes with sigma 0 and the next estimate.
-            return core.bm3d.RGB2OPP(out, sample=1) if planes == 3 else out
+            return core.bm3d.RGB2OPP(out, sample=1) if opp else out
         if name == 'bm3d':
             options: Dict[str, Any] = {key: stage[key] for key in ('block_size', 'block_step', 'group_size', 'bm_range',
                                                                    'bm_step', 'th_mse') if stage[key] is not None}

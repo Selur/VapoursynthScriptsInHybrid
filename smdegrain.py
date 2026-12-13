@@ -387,7 +387,7 @@ def _bm3d_prefilter(clip: vs.VideoNode, chroma: bool, device: Optional[int], bac
     return work if fmt.color_family == vs.GRAY else core.std.ShufflePlanes([work, clip], [0, 1, 2], vs.YUV)
 
 def _bm3dvk2_prefilter(clip: vs.VideoNode, params: Dict[str, Any]) -> vs.VideoNode:
-    '''CBM3D on bm3dvk2, which takes RGB only: full-range RGBS and back, sigma scaled to full range (255/219 for limited input).'''
+    '''CBM3D on bm3dvk2 in the opponent colour space (denoises better than YCbCr): full-range RGBS and back, sigma scaled to full range (255/219 for limited input).'''
     with clip.get_frame(0) as f:
         matrix = f.props.get('_Matrix')
     limited = is_limited_range(clip)

@@ -986,7 +986,7 @@ def BM3D(clip: vs.VideoNode, sigma: Sequence[float], radius: int = 0, block_step
     32-bit float. Looked for in this order: bm3dcuda, bm3dhip, bm3dmetal, bm3dvk2, bm3dvk, vsfeel, bm3dcpu, core.bm3d, then vszip
     (CPU, needs vszip 24 or newer). backend
     ('bm3dcuda', 'bm3dhip', 'bm3dmetal', 'bm3dvk2', 'bm3dvk', 'vsfeel', 'bm3dcpu', 'bm3d' or 'vszip') moves that implementation to the front, a GPU one
-    followed by bm3dcpu (the Vulkan ports bm3dvk, bm3dvk2 and vsfeel by bm3d); bm3dvk2 takes Gray or RGBS (RGB is denoised in the
+    followed by bm3dcpu (the Vulkan ports bm3dvk, bm3dvk2 and vsfeel by bm3d); bm3dvk2 takes Gray, YUV (blocks matched on luma) or RGBS (RGB is denoised in the
     opponent colour space, sigma per opponent plane), RGBS goes to bm3dvk2 only and raises vs.Error without it, and the
     default order skips the Vulkan ports when the core's Vulkan device is a CPU (llvmpipe); it matters where every plugin is autoloaded (Linux, macOS), with explicit loading only
     the chosen one is there anyway. A GPU plugin that cannot create its filter (no usable card, e.g. an AMD iGPU the bundled ROCm runtime does not support) is skipped with
@@ -999,8 +999,6 @@ def BM3D(clip: vs.VideoNode, sigma: Sequence[float], radius: int = 0, block_step
 
     def create(name: str) -> vs.VideoNode:
         if name == 'bm3dvk2':
-            if clip.format.color_family not in (vs.GRAY, vs.RGB):
-                raise vs.Error('bm3dvk2 takes Gray or RGB (opponent colour space) only, no CBM3D on YUV')
             options = dict(ps_num=ps_num, ps_range=ps_range) if radius > 0 else {}
             planes = [sigma[0]] if clip.format.color_family == vs.GRAY else list(sigma)
             out = core.bm3dvk2.BM3D(clip, sigma=planes, radius=radius, block_step=block_step, bm_range=bm_range, **options)
