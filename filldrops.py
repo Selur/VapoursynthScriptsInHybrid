@@ -53,7 +53,7 @@ def fillWithMVToolsM(clip: vs.VideoNode, start: int, end: int, tools: Optional[M
 
     for i in range(count):
         time = 100.0 * (i + 1) / (count + 1)
-        clips.append(MV.FlowInter(pair, super, mvbw=vbe, mvfw=vfe, time=time)[:1])
+        clips.append(MV.FlowInter(pair, super, mvbw=vbe, mvfw=vfe, time=time, blend=False)[:1])
 
     return core.std.Splice(clips)
 
@@ -156,7 +156,7 @@ def fillWithMVTools(clip: vs.VideoNode, tools: Optional[Mapping[str, str]] = Non
     super = MV.Super(clip, pel=2, blksize=8, overlap=0)
     vfe = MV.Analyse(super, truemotion=True, isb=False, delta=1)
     vbe = MV.Analyse(super, truemotion=True, isb=True, delta=1)
-    return MV.FlowInter(clip, super, mvbw=vbe, mvfw=vfe, time=50)
+    return MV.FlowInter(clip, super, mvbw=vbe, mvfw=vfe, time=50, blend=False)
 
 
 def fillWithRIFE(clip: vs.VideoNode, firstframe: int, rifeModel: int = 22, rifeTTA: bool = False, rifeUHD: bool = False, sceneThresh: float = 0.15, scd_thscd1: float = 400.0, scd_thscd2: float = 130.0, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:

@@ -20,7 +20,7 @@ def _analyseClip(clip: vs.VideoNode) -> vs.VideoNode:
     return core.resize.Point(clip, format=clip.format.replace(sample_type=vs.INTEGER, bits_per_sample=8), dither_type='none')
 
 
-def InterFrameCustom(Input: vs.VideoNode, Preset: str = 'Medium', Tuning: str = 'Film', NewNum: Optional[int] = None, NewDen: int = 1, GPU: bool = False, InputType: str = '2D', OverrideAlgo: Optional[int] = None, OverrideArea: Optional[int] = None, FrameDouble: bool = False, overwriteSuper: str = '', overwriteVectors: str = '', overwriteSmooth: str = '', AreaBlend: Optional[float] = None) -> vs.VideoNode:
+def InterFrameCustom(Input: vs.VideoNode, Preset: str = 'Medium', Tuning: str = 'Film', NewNum: Optional[int] = None, NewDen: int = 1, GPU: bool = False, InputType: str = '2D', OverrideAlgo: Optional[int] = None, OverrideArea: Optional[int] = None, FrameDouble: bool = False, overwriteSuper: str = '', overwriteVectors: str = '', overwriteSmooth: str = '', AreaBlend: Optional[float] = None, SceneBlend: bool = False) -> vs.VideoNode:
     if not isinstance(Input, vs.VideoNode):
         raise vs.Error('InterFrame: This is not a clip')
 
@@ -37,6 +37,9 @@ def InterFrameCustom(Input: vs.VideoNode, Preset: str = 'Medium', Tuning: str = 
 
     if InputType not in ['2D', 'SBS', 'OU', 'HSBS', 'HOU']:
         raise vs.Error(f"InterFrame: '{InputType}' is not a valid InputType")
+
+    # at a scene change: blend the neighbouring frames (true) or repeat the first frame after the cut (false)
+    Blend = 'true' if SceneBlend else 'false'
 
     def InterFrameProcess(clip: vs.VideoNode, overwriteSuper: str = '', overwriteVectors: str = '', overwriteSmooth: str = '') -> vs.VideoNode:
         if overwriteSuper == '':
@@ -119,9 +122,9 @@ def InterFrameCustom(Input: vs.VideoNode, Preset: str = 'Medium', Tuning: str = 
               SmoothString += f',area_blend:{AreaBlend}'
 
           if Tuning == 'weak':
-              SmoothString += '},scene:{blend:true,mode:0,limits:{blocks:50}}}'
+              SmoothString += '},scene:{blend:' + Blend + ',mode:0,limits:{blocks:50}}}'
           else:
-              SmoothString += '},scene:{blend:true,mode:0}}'
+              SmoothString += '},scene:{blend:' + Blend + ',mode:0}}'
         else:
           SmoothString = overwriteSmooth
 
@@ -163,7 +166,7 @@ def InterFrameCustom(Input: vs.VideoNode, Preset: str = 'Medium', Tuning: str = 
 #                   about the content of non-existent frames                   #
 #      Its main use is to give videos higher framerates like newer TVs do      #
 #------------------------------------------------------------------------------#
-def InterFrame(Input: vs.VideoNode, Preset: str = 'Medium', Tuning: str = 'Film', NewNum: Optional[int] = None, NewDen: int = 1, GPU: bool = False, InputType: str = '2D', OverrideAlgo: Optional[int] = None, OverrideArea: Optional[int] = None, FrameDouble: bool = False, AreaBlend: Optional[float] = None) -> vs.VideoNode:
+def InterFrame(Input: vs.VideoNode, Preset: str = 'Medium', Tuning: str = 'Film', NewNum: Optional[int] = None, NewDen: int = 1, GPU: bool = False, InputType: str = '2D', OverrideAlgo: Optional[int] = None, OverrideArea: Optional[int] = None, FrameDouble: bool = False, AreaBlend: Optional[float] = None, SceneBlend: bool = False) -> vs.VideoNode:
     if not isinstance(Input, vs.VideoNode):
         raise vs.Error('InterFrame: this is not a clip')
 
@@ -180,6 +183,9 @@ def InterFrame(Input: vs.VideoNode, Preset: str = 'Medium', Tuning: str = 'Film'
 
     if InputType not in ['2D', 'SBS', 'OU', 'HSBS', 'HOU']:
         raise vs.Error(f"InterFrame: '{InputType}' is not a valid InputType")
+
+    # at a scene change: blend the neighbouring frames (true) or repeat the first frame after the cut (false)
+    Blend = 'true' if SceneBlend else 'false'
 
     def InterFrameProcess(clip: vs.VideoNode) -> vs.VideoNode:
         # Create SuperString
@@ -256,9 +262,9 @@ def InterFrame(Input: vs.VideoNode, Preset: str = 'Medium', Tuning: str = 'Film'
             SmoothString += f',area_blend:{AreaBlend}'
 
         if Tuning == 'weak':
-            SmoothString += '},scene:{blend:true,mode:0,limits:{blocks:50}}}'
+            SmoothString += '},scene:{blend:' + Blend + ',mode:0,limits:{blocks:50}}}'
         else:
-            SmoothString += '},scene:{blend:true,mode:0}}'
+            SmoothString += '},scene:{blend:' + Blend + ',mode:0}}'
 
         # Make interpolation vector clip
         # SVSuper/SVAnalyse need 8-bit input; SVSmoothFps renders the 10/16-bit source itself

@@ -161,7 +161,7 @@ class ReplaceMultipleFrames:
         sup = MV.Super(clip, pel=2, hpad=0, vpad=0, blksize=16, overlap=0)
         bvec = MV.Analyse(sup, blksize=16, isb=True, chroma=True, search=3, searchparam=1)
         fvec = MV.Analyse(sup, blksize=16, isb=False, chroma=True, search=3, searchparam=1)
-        return MV.FlowFPS(clip, sup, bvec, fvec, num=num, den=1, mask=2)
+        return MV.FlowFPS(clip, sup, bvec, fvec, num=num, den=1, mask=2, blend=False)
 
     @property
     def out(self) -> vs.VideoNode:
