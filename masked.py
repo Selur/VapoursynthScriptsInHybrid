@@ -1,6 +1,6 @@
 from __future__ import annotations
 import vapoursynth as vs
-from math import sqrt
+from math import sqrt, cos, radians
 
 from typing import Union, List, Mapping, Optional, Sequence
 import misc
@@ -364,16 +364,20 @@ def _parse_rgb_color(color: Union[str, Sequence[int]]) -> List[float]:
     return [c / 255.0 for c in rgb]
 
 
-# Mask of all pixels near any of the given RGB colors ('#RRGGBB' or (r, g, b), 0-255); distance is measured in Y'CbCr on a 0-255 scale.
+# Mask of all pixels near any of the given RGB colors ('#RRGGBB' or (r, g, b), 0-255).
+# mode 'distance': Y'CbCr distance (0-255 scale) up to tolerance; mode 'hue': hue within hue_range degrees and saturation (0-255 scale) of at least min_saturation.
 def color_range_mask(clip: vs.VideoNode, colors: Union[str, Sequence[int], Sequence[Union[str, Sequence[int]]]], tolerance: float = 30.0,
                      softness: float = 10.0, luma_weight: float = 0.5, expand: int = 0, blur: int = 0, matrix: Optional[str] = None,
+                     mode: str = 'distance', hue_range: float = 30.0, min_saturation: float = 30.0,
                      tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
     if isinstance(colors, str) or (len(colors) == 3 and all(isinstance(c, (int, float)) for c in colors)):
         colors = [colors]
     if not colors:
         raise ValueError("color_range_mask: colors must name at least one color.")
-    if tolerance < 0 or softness < 0 or luma_weight < 0:
-        raise ValueError("color_range_mask: tolerance, softness and luma_weight must not be negative.")
+    if tolerance < 0 or softness < 0 or luma_weight < 0 or hue_range < 0 or min_saturation < 0:
+        raise ValueError("color_range_mask: tolerance, softness, luma_weight, hue_range and min_saturation must not be negative.")
+    if mode not in ('distance', 'hue'):
+        raise ValueError(f"color_range_mask: unknown mode '{mode}', use 'distance' or 'hue'.")
     targets = [_parse_rgb_color(c) for c in colors]
 
     if clip.format.color_family == vs.RGB:
@@ -393,7 +397,26 @@ def color_range_mask(clip: vs.VideoNode, colors: Union[str, Sequence[int], Seque
     weights = [luma_weight * luma_weight, 1.0, 1.0]
 
     terms = []
-    for target in targets:
+    for target in targets if mode == 'hue' else []:
+        cb = f"x {rows[1][0]:.8f} * y {rows[1][1]:.8f} * + z {rows[1][2]:.8f} * +"
+        cr = f"x {rows[2][0]:.8f} * y {rows[2][1]:.8f} * + z {rows[2][2]:.8f} * +"
+        tcb = sum(c * t for c, t in zip(rows[1], target))
+        tcr = sum(c * t for c, t in zip(rows[2], target))
+        tsat = sqrt(tcb * tcb + tcr * tcr)
+        if tsat < 1.0:
+            raise ValueError(f"color_range_mask: color {target} is grey and has no hue; use mode 'distance' for it.")
+        sat = f"{cb} dup * {cr} dup * + sqrt"
+        cosine = f"{cb} {tcb / tsat:.8f} * {cr} {tcr / tsat:.8f} * + {sat} 0.000001 max /"
+        inner = cos(radians(min(hue_range, 180.0)))
+        if softness > 0:
+            outer = cos(radians(min(hue_range + softness, 180.0)))
+            hue_weight = f"{cosine} {outer:.8f} - {max(inner - outer, 1e-6):.8f} / 0 max 1 min"
+            sat_weight = f"{sat} {min_saturation - softness:.6f} - {softness:.6f} / 0 max 1 min"
+        else:
+            hue_weight = f"{cosine} {inner:.8f} >= 1 0 ?"
+            sat_weight = f"{sat} {min_saturation:.6f} >= 1 0 ?"
+        terms.append(f"{hue_weight} {sat_weight} min")
+    for target in targets if mode == 'distance' else []:
         parts = []
         for row, weight in zip(rows, weights):
             offset = sum(c * t for c, t in zip(row, target))
@@ -409,7 +432,7 @@ def color_range_mask(clip: vs.VideoNode, colors: Union[str, Sequence[int], Seque
     is_float = clip.format.sample_type == vs.FLOAT
     if not is_float:
         expr += f" {(1 << bits) - 1} *"
-    out_format = core.query_video_format(vs.GRAY, vs.FLOAT if is_float else vs.INTEGER, 32 if is_float else bits, 0, 0)
+    out_format = core.query_video_format(vs.GRAY, vs.FLOAT if is_float else vs.INTEGER, bits, 0, 0)
 
     planes = [core.std.ShufflePlanes(rgb, i, vs.GRAY) for i in range(3)]
     EXPR = get_expr(tools)
