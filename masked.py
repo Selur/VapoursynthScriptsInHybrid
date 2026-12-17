@@ -478,6 +478,12 @@ def MotionMask(clip: vs.VideoNode, planes: Optional[Union[int, Sequence[int]]] =
 
     th1 = _expand(th1, 10)
     th2 = _expand(th2, 10)
+    for name, values in (('th1', th1), ('th2', th2)):
+        if any(t < 0 or t > 255 for t in values):
+            raise vs.Error(f"MotionMask: {name} must be between 0 and 255 (inclusive).")
+    # thresholds are 8-bit values, scaled to the clip's bit depth like the plugin
+    th1 = [t * max_val // 255 for t in th1]
+    th2 = [t * max_val // 255 for t in th2]
 
     prev = clip[0] + clip[:-1]
 
