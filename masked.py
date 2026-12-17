@@ -347,6 +347,80 @@ def make_color_mask(clip: vs.VideoNode,
     # Output GRAY8
     return core.resize.Bicubic(mask, format=vs.GRAY8)
 
+
+_COLOR_RANGE_KR_KB = {'709': (0.2126, 0.0722), '470bg': (0.299, 0.114), '170m': (0.299, 0.114), '2020ncl': (0.2627, 0.0593)}
+
+
+def _parse_rgb_color(color: Union[str, Sequence[int]]) -> List[float]:
+    if isinstance(color, str):
+        value = color.strip().lstrip('#')
+        if len(value) != 6:
+            raise ValueError(f"color_range_mask: '{color}' is no '#RRGGBB' color.")
+        rgb = [int(value[i:i + 2], 16) for i in (0, 2, 4)]
+    else:
+        rgb = list(color)
+        if len(rgb) != 3 or any(c < 0 or c > 255 for c in rgb):
+            raise ValueError(f"color_range_mask: {color} is no (r, g, b) color with values 0-255.")
+    return [c / 255.0 for c in rgb]
+
+
+# Mask of all pixels near any of the given RGB colors ('#RRGGBB' or (r, g, b), 0-255); distance is measured in Y'CbCr on a 0-255 scale.
+def color_range_mask(clip: vs.VideoNode, colors: Union[str, Sequence[int], Sequence[Union[str, Sequence[int]]]], tolerance: float = 30.0,
+                     softness: float = 10.0, luma_weight: float = 0.5, expand: int = 0, blur: int = 0, matrix: Optional[str] = None,
+                     tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
+    if isinstance(colors, str) or (len(colors) == 3 and all(isinstance(c, (int, float)) for c in colors)):
+        colors = [colors]
+    if not colors:
+        raise ValueError("color_range_mask: colors must name at least one color.")
+    if tolerance < 0 or softness < 0 or luma_weight < 0:
+        raise ValueError("color_range_mask: tolerance, softness and luma_weight must not be negative.")
+    targets = [_parse_rgb_color(c) for c in colors]
+
+    if clip.format.color_family == vs.RGB:
+        rgb = core.resize.Bicubic(clip, format=vs.RGBS)
+    elif clip.format.color_family == vs.YUV:
+        rgb = core.resize.Bicubic(clip, format=vs.RGBS, matrix_in_s=matrix) if matrix else core.resize.Bicubic(clip, format=vs.RGBS)
+    else:
+        raise ValueError("color_range_mask: clip must be RGB or YUV.")
+
+    kr, kb = _COLOR_RANGE_KR_KB.get(matrix or '709', _COLOR_RANGE_KR_KB['709'])
+    kg = 1.0 - kr - kb
+    # rows map R'G'B' (0-1) to Y', Cb, Cr, all scaled to 0-255
+    rows = [[kr, kg, kb],
+            [-kr / (2 * (1 - kb)), -kg / (2 * (1 - kb)), 0.5],
+            [0.5, -kg / (2 * (1 - kr)), -kb / (2 * (1 - kr))]]
+    rows = [[c * 255.0 for c in row] for row in rows]
+    weights = [luma_weight * luma_weight, 1.0, 1.0]
+
+    terms = []
+    for target in targets:
+        parts = []
+        for row, weight in zip(rows, weights):
+            offset = sum(c * t for c, t in zip(row, target))
+            parts.append(f"x {row[0]:.8f} * y {row[1]:.8f} * + z {row[2]:.8f} * + {offset:.8f} - dup * {weight:.8f} *")
+        dist = f"{parts[0]} {parts[1]} + {parts[2]} + sqrt"
+        if softness > 0:
+            terms.append(f"{tolerance + softness:.6f} {dist} - {softness:.6f} / 0 max 1 min")
+        else:
+            terms.append(f"{dist} {tolerance:.6f} <= 1 0 ?")
+    expr = terms[0] + ''.join(f" {t} max" for t in terms[1:])
+
+    bits = clip.format.bits_per_sample
+    is_float = clip.format.sample_type == vs.FLOAT
+    if not is_float:
+        expr += f" {(1 << bits) - 1} *"
+    out_format = core.query_video_format(vs.GRAY, vs.FLOAT if is_float else vs.INTEGER, 32 if is_float else bits, 0, 0)
+
+    planes = [core.std.ShufflePlanes(rgb, i, vs.GRAY) for i in range(3)]
+    EXPR = get_expr(tools)
+    mask = EXPR(planes, expr=expr, format=out_format.id)
+    for _ in range(max(0, expand)):
+        mask = core.std.Maximum(mask)
+    if blur > 0:
+        mask = core.std.BoxBlur(mask, hradius=blur, vradius=blur)
+    return core.std.SetFrameProps(mask, _ColorRange=0)
+
+
 def MotionMask(clip: vs.VideoNode, planes: Optional[Union[int, Sequence[int]]] = None, th1: Optional[Union[int, Sequence[int]]] = None, th2: Optional[Union[int, Sequence[int]]] = None, tht: int = 10, sc_value: int = 0, scd_thscd1: float = 400.0, scd_thscd2: float = 130.0, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
 
     if pick_tool(tools, 'motionmask', ('motionmask', 'std')) == 'motionmask':
