@@ -495,26 +495,16 @@ def _scene_distances(scenes: vs.VideoNode, radT: int, first: int, last: int) -> 
     return core.std.ModifyFrame(scenes, back + fwd, _props)
 
 
-def _reflect_offset(o: int, p: int, q: int) -> int:
-    """Fold temporal offset o into the scene window [-p, q] (-1 = no limit) by mirroring at its edges."""
-    lo = -p if p >= 0 else None
-    hi = q if q >= 0 else None
-    if lo is not None and hi is not None and lo == hi:
-        return 0
-    while True:
-        if lo is not None and o < lo:
-            o = 2 * lo - o
-        elif hi is not None and o > hi:
-            o = 2 * hi - o
-        else:
-            return o
+def _outside_scene(o: int, p: int, q: int) -> bool:
+    """True if temporal offset o lies outside the scene window [-p, q] (-1 = no limit)."""
+    return (o < 0 and 0 <= p < -o) or (o > 0 and 0 <= q < o)
 
 
-def _scene_mirrored(cand: Dict[int, vs.VideoNode], o: int, dist: vs.VideoNode) -> vs.VideoNode:
-    """Neighbour at offset o, replaced by its mirror image inside the scene when o crosses a scene change."""
+def _scene_limited(neighbour: vs.VideoNode, center: vs.VideoNode, o: int, dist: vs.VideoNode) -> vs.VideoNode:
+    """Neighbour at offset o, replaced by the current frame when o crosses a scene change."""
     def _pick(n: int, f: vs.VideoFrame) -> vs.VideoNode:
-        return cand[_reflect_offset(o, f.props['_SpotLessSceneP'], f.props['_SpotLessSceneQ'])]
-    return core.std.FrameEval(cand[o], _pick, prop_src=dist)
+        return center if _outside_scene(o, f.props['_SpotLessSceneP'], f.props['_SpotLessSceneQ']) else neighbour
+    return core.std.FrameEval(neighbour, _pick, prop_src=dist)
 
 
 def SpotLess(
@@ -576,8 +566,8 @@ tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
         ref:        Optional reference clip for mv.Super.
         mStart:     Mirror-pad beginning of clip.
         mEnd:       Mirror-pad end of clip.
-        mScenes:    Mirror the temporal window at scene changes, so the first and last frames of a scene
-                    get neighbours from their own scene.
+        mScenes:    Replace neighbours beyond a scene change with the current frame, so the first and last
+                    frames of a scene are not filled from compensated frames of the other scene.
         scThresh:   Scene change threshold for misc.SCDetect (0.0–1.0); 0 = use the
                     _SceneChangePrev/_SceneChangeNext properties already on the clip.
         scd_thscd1, scd_thscd2: SCDetect thresholds when tools['scd'] is 'mv'.
@@ -681,12 +671,8 @@ tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
 
         if dist is not None:
             # isb=True vectors compensate the following frames, isb=False the preceding ones
-            cand = {0: denoised}
-            for d in range(radT):
-                cand[d + 1] = bc[d]
-                cand[-(d + 1)] = fc[d]
-            bc = [_scene_mirrored(cand, d + 1, dist) for d in range(radT)]
-            fc = [_scene_mirrored(cand, -(d + 1), dist) for d in range(radT)]
+            bc = [_scene_limited(bc[d], denoised, d + 1, dist) for d in range(radT)]
+            fc = [_scene_limited(fc[d], denoised, -(d + 1), dist) for d in range(radT)]
 
         ic = core.std.Interleave(bc + [denoised] + fc)
 
@@ -740,7 +726,7 @@ def SpotDelta(
     ref: Optional[vs.VideoNode] = None,# reference clip for mv.Super
     mStart: bool = False,              # mirror-pad clip start to reduce border artefacts
     mEnd: bool = False,                # mirror-pad clip end
-    mScenes: bool = False,             # mirror the temporal window at scene changes
+    mScenes: bool = False,             # no neighbours from beyond a scene change
     scThresh: float = 0.1,             # scene change threshold, 0 = existing frame properties
     scd_thscd1: float = 400.0,         # SCDetect with tools["scd"] = "mv": changed-block SAD
     scd_thscd2: float = 130.0,         # SCDetect with tools["scd"] = "mv": share of changed blocks
@@ -806,7 +792,7 @@ tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
     ref             Optional external reference clip for mv.Super.
     mStart          Mirror-pad clip start to reduce border artefacts. Default False.
     mEnd            Mirror-pad clip end. Default False.
-    mScenes         Mirror the temporal window at scene changes. Default False.
+    mScenes         Replace neighbours beyond a scene change with the current frame. Default False.
     scThresh        Scene change threshold (misc.SCDetect), 0 = use existing _SceneChangePrev/Next. Default 0.1.
     scd_thscd1      SCDetect thscd1 when tools['scd'] is 'mv'. Default 400.
     scd_thscd2      SCDetect thscd2 when tools['scd'] is 'mv'. Default 130.
