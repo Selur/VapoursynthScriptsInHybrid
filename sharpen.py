@@ -913,6 +913,60 @@ def UnsharpMask(clip: vs.VideoNode, strength: int = 64, radius: int = 3, thresho
     # Apply the sharpening expression using the selected Expr function
     return expr_func(clips=[clip, blurclip], expr=expressions)
 
+
+# RCAS from AMD FidelityFX FSR 1 (MIT, Copyright (C) 2023 Advanced Micro Devices, Inc.), following RdenBlaauwen/RCAS-for-ReShade
+def _rpn_fold(op: str, terms: Sequence[str]) -> str:
+    out = terms[0]
+    for term in terms[1:]:
+        out += f' {term} {op}'
+    return out
+
+
+def _rcas_expr(peak: float, sharpness: float, limit: float, denoise: bool) -> str:
+    b, d, f, h, e = 'x[0,-1]', 'x[-1,0]', 'x[1,0]', 'x[0,1]', 'x'
+    mn = _rpn_fold('min', (b, d, f, h))
+    mx = _rpn_fold('max', (b, d, f, h))
+    ring = f'{b} {d} + {f} + {h} +'
+    # lobe weight that keeps the ring minimum above 0 and the ring maximum below peak
+    hit_min = f'{mn} {mx} 4 * 1e-5 max /'
+    hit_max = f'{peak!r} {mx} - {mn} 4 * {4.0 * peak!r} - -1e-5 min /'
+    lobe = f'{hit_min} -1 * {hit_max} max 0 min {-limit!r} max {sharpness!r} *'
+    if denoise:
+        # 1 - 0.5 * |mean(ring) - centre| / range: less sharpening where the centre looks like noise
+        rng = f'{mx} {e} max {mn} {e} min - 1e-6 max'
+        lobe = f'{lobe} {ring} 0.25 * {e} - abs {rng} / 0 max 1 min -0.5 * 1 + *'
+    return f'{ring} {lobe} * {e} + {lobe} 4 * 1 + /'
+
+
+def RCAS(clip: vs.VideoNode, sharpness: float = 0.6, limit: float = 0.1875, denoise: bool = True,
+         tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
+    """RCAS (robust contrast adaptive sharpening, AMD FidelityFX FSR 1) on the luma plane.
+
+    Cross-shaped 5-tap filter whose negative lobe is solved per pixel so that the ring does not clip, then scaled by sharpness.
+
+    Parameters:
+    clip (vs.VideoNode): YUV or GRAY, 8-16 bit integer or 32 bit float; chroma is copied.
+    sharpness (float): Sharpening strength, 0.0 (off) to 1.0, default 0.6.
+    limit (float): Largest negative lobe weight, 0.0 to 0.1875 (AMD's value), default 0.1875; lower values sharpen less at strong edges.
+    denoise (bool): Reduce sharpening where the centre pixel stands out from its ring like noise (AMD's RCAS_DENOISE), default True.
+    tools (Mapping[str, str]): Backend choice, family 'expr'.
+
+    Returns:
+    vs.VideoNode: Sharpened clip in the input format.
+    """
+    fmt = clip.format
+    if fmt is None or fmt.color_family not in (vs.YUV, vs.GRAY):
+        raise vs.Error('RCAS: only constant YUV or GRAY input is supported')
+    if fmt.sample_type == vs.FLOAT and fmt.bits_per_sample != 32:
+        raise vs.Error('RCAS: half float is not supported')
+    if not 0.0 <= sharpness <= 1.0:
+        raise vs.Error('RCAS: sharpness must be between 0.0 and 1.0')
+    if not 0.0 <= limit <= 0.1875:
+        raise vs.Error('RCAS: limit must be between 0.0 and 0.1875')
+    peak = 1.0 if fmt.sample_type == vs.FLOAT else float((1 << fmt.bits_per_sample) - 1)
+    expr = _rcas_expr(peak, float(sharpness), float(limit), denoise)
+    return relative_expr(clip, [expr] + [''] * (fmt.num_planes - 1), tools=tools)
+
 # aWarpSharp2 emulation on top of vapoursynth-awarp: ASobel and ABlur of the warp plugin rebuilt with Expr
 class _MaskOps:
     """Warp plugin arithmetic as one relative-pixel expression (akarin, cranexpr) or, for std.Expr (no floor), as rounded shifted clips."""
