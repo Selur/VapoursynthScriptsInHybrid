@@ -206,22 +206,18 @@ def hue_mask(clip: vs.VideoNode, min_hue: Union[float, int], max_hue: Union[floa
 
 def FinegrainMask(clip: vs.VideoNode, mode: str="RemoveGrain", tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
     """
-    Create a fine detail mask using RemoveGrain for smoothing and difference detection.
+    Create a fine detail mask: the absolute difference between the luma and a smoothed version of it.
 
     Parameters:
     clip      : Input clip (must be YUV or GRAY, int or float).
-    mode      : Smoothing mode to use.
+    mode      : Smoother to use: "RemoveGrain", "Bilinear" or "mClean".
 
     Returns:
-    A binary mask highlighting fine detail areas.
+    A gray mask, bright on fine detail and grain; flat areas are 0.
     """
 
-    # Check format and get bit depth
     isFLOAT = clip.format.sample_type == vs.FLOAT
-    if isFLOAT:
-        peak = 1.0
-    else:
-        peak = (1 << clip.format.bits_per_sample) - 1
+    EXPR = get_expr(tools)
 
     # Extract luma if needed
     luma = core.std.ShufflePlanes(clip, planes=0, colorfamily=vs.GRAY)
@@ -298,20 +294,11 @@ def FinegrainMask(clip: vs.VideoNode, mode: str="RemoveGrain", tools: Optional[M
       smoothed = core.resize.Bicubic(smoothed, format=target_gray_format)
 
       luma = core.resize.Bicubic(luma, format=target_gray_format)
-      return core.std.MakeDiff(luma, smoothed)
 
     else:
       raise ValueError(f"FinedetailMask: mode, unknown mode '{mode}'.")
 
-    # Make difference
-    diff = core.std.MakeDiff(luma, smoothed)
-
-    # Use Expr to compute absolute diff from mid-gray
-    expr = f"x {peak/2} - abs" if isinstance(peak, float) else f"x {int(peak)//2} - abs"
-    EXPR = get_expr(tools)
-    mask = EXPR([diff], expr=expr)
-    
-    return mask
+    return EXPR([luma, smoothed], expr="x y - abs")
    
 # experimental
 def make_color_mask(clip: vs.VideoNode,
@@ -527,6 +514,7 @@ def bilinear_denoise(clip: vs.VideoNode, scale: float = 0.5, rg: bool=False, too
     Parameters:
         clip   (vs.VideoNode): Input clip.
         scale         (float): Downscale factor (0 < scale < 1).
+        rg             (bool): Run RemoveGrain mode 17 on the result.
         
     Returns:
         vs.VideoNode: Denoised clip.
@@ -561,10 +549,7 @@ def bilinear_denoise(clip: vs.VideoNode, scale: float = 0.5, rg: bool=False, too
     up = core.resize.Bilinear(down, w, h)
     
     if rg:
-      rgMode = 17
-      isFLOAT = clip.format.sample_type == vs.FLOAT
-      smoothed = get_rg(is_float=isFLOAT, tools=tools)(clip=up, mode=rgMode)
-      
+      up = get_rg(is_float=fmt.sample_type == vs.FLOAT, tools=tools)(clip=up, mode=17)
 
     return up
 
