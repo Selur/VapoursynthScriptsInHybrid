@@ -129,9 +129,10 @@ def _trtexec(plugin_path: str, trt_version: List[int]) -> Path:
     raise FileNotFoundError(f"vs_undistort_mlrt: No trtexec for TensorRT {'.'.join(map(str, trt_version))} found (looked for {bundled} and trtexec in PATH).")
 
 
-def _build_engine(onnx_path: str, engine_path: str, temp_window: int, engine_w: int, engine_h: int, interpolation: str, trt_version: List[int], trtexec_path: Path) -> None:
+def _build_engine(onnx_path: str, engine_path: str, temp_window: int, engine_w: int, engine_h: int, interpolation: str, trt_version: List[int], trtexec_path: Path,
+                  device_id: int = 0) -> None:
     # compute capability >= 12 (RTX 50) with bicubic needs dynamic shapes and no workspace limit
-    bic50 = interpolation == "bicubic" and int(core.trt.DeviceProperties(0)["major"]) >= 12
+    bic50 = interpolation == "bicubic" and int(core.trt.DeviceProperties(device_id)["major"]) >= 12
     opt_shapes = f"input:1x{temp_window * 3}x{engine_h}x{engine_w}"
     min_shapes = f"input:1x{temp_window * 3}x{engine_h}x{engine_w - 8 if trt_version >= [11, 2, 0] or bic50 else engine_w}"
     io_formats = "fp16:chw" if trt_version[0] < 11 else "chw"
@@ -141,6 +142,7 @@ def _build_engine(onnx_path: str, engine_path: str, temp_window: int, engine_w: 
         *(["--markDebug=grid_sampler,grid_sampler_1"] if interpolation == "bicubic" else []),
         *(["--memPoolSize=workspace:6144"] if not bic50 else []),
         "--skipInference",
+        f"--device={device_id}",
         "--avgTiming=8",
         "--builderOptimizationLevel=3",
         f"--inputIOFormats={io_formats}",
@@ -162,9 +164,12 @@ def _build_engine(onnx_path: str, engine_path: str, temp_window: int, engine_w: 
         raise RuntimeError(msg) from e
 
 
-def _get_engine(onnx_path: str, engine_dir: str, temp_window: int, engine_w: int, engine_h: int, interpolation: str, force_rebuild: bool = False) -> str:
+def _get_engine(onnx_path: str, engine_dir: str, temp_window: int, engine_w: int, engine_h: int, interpolation: str, force_rebuild: bool = False,
+                device_id: int = 0) -> str:
     os.makedirs(engine_dir, exist_ok=True)
-    engine_path = os.path.join(engine_dir, f"undistort_{interpolation}_t{temp_window}_h{engine_h}_w{engine_w}_fp16.engine")
+    # engines of device 0 keep their name, other devices may be another GPU generation
+    device = f"_d{device_id}" if device_id else ""
+    engine_path = os.path.join(engine_dir, f"undistort_{interpolation}_t{temp_window}_h{engine_h}_w{engine_w}_fp16{device}.engine")
     info = _plugin_info()
     if not force_rebuild and os.path.isfile(engine_path) and os.path.getsize(engine_path) >= 512:
         return engine_path
@@ -174,15 +179,15 @@ def _get_engine(onnx_path: str, engine_dir: str, temp_window: int, engine_w: int
     trt_version_list = [trt_version // 10000, (trt_version % 10000) // 100, trt_version % 100]
     trtexec_path = _trtexec(plugin_path, trt_version_list)
     logging.warning("vs_undistort_mlrt: Building new TensorRT engine for interpolation='%s' with temp_window=%d, width=%d, and height=%d. This may take a few minutes.", interpolation, temp_window, engine_w, engine_h)
-    _build_engine(onnx_path, engine_path, temp_window, engine_w, engine_h, interpolation, trt_version_list, trtexec_path)
+    _build_engine(onnx_path, engine_path, temp_window, engine_w, engine_h, interpolation, trt_version_list, trtexec_path, device_id)
     logging.warning("vs_undistort_mlrt: Engine building complete.")
     return engine_path
 
 
 def _tensorrt_inference(input_clips: List[vs.VideoNode], onnx_path: str, engine_dir: str, temp_window: int, tile_w: int, tile_h: int, overlap: int, tiles: int,
-                        interpolation: str, flex_out_prop: str) -> Mapping[str, Union[vs.VideoNode, int]]:
-    engine_path = _get_engine(onnx_path, engine_dir, temp_window, tile_w, tile_h, interpolation)
-    model_args = dict(engine_path=engine_path, num_streams=1, flexible_output_prop=flex_out_prop, **(dict(tilesize=(tile_w, tile_h), overlap=(overlap, overlap)) if tiles > 1 else {}))
+                        interpolation: str, flex_out_prop: str, device_id: int = 0) -> Mapping[str, Union[vs.VideoNode, int]]:
+    engine_path = _get_engine(onnx_path, engine_dir, temp_window, tile_w, tile_h, interpolation, device_id=device_id)
+    model_args = dict(engine_path=engine_path, num_streams=1, device_id=device_id, flexible_output_prop=flex_out_prop, **(dict(tilesize=(tile_w, tile_h), overlap=(overlap, overlap)) if tiles > 1 else {}))
     try:
         return core.trt.Model(input_clips, **model_args)
     except vs.Error as e:
@@ -190,12 +195,12 @@ def _tensorrt_inference(input_clips: List[vs.VideoNode], onnx_path: str, engine_
         if not any(k in str(e).lower() for k in ("serialize", "serialization", "deserialize", "deserialization")):
             raise
         logging.warning("vs_undistort_mlrt: Engine loading failed. This may be due to a TensorRT or driver update. Rebuilding...")
-        model_args["engine_path"] = _get_engine(onnx_path, engine_dir, temp_window, tile_w, tile_h, interpolation, force_rebuild=True)
+        model_args["engine_path"] = _get_engine(onnx_path, engine_dir, temp_window, tile_w, tile_h, interpolation, force_rebuild=True, device_id=device_id)
         return core.trt.Model(input_clips, **model_args)
 
 
 def undistort(clip: vs.VideoNode, temp_window: int = 10, window_overlap: int = 0, interpolation: str = "bicubic", tiles: int = 1, overlap: int = 8,
-              model_folder: Optional[str] = None, engine_folder: Optional[str] = None, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
+              model_folder: Optional[str] = None, engine_folder: Optional[str] = None, tools: Optional[Mapping[str, str]] = None, device_id: int = 0) -> vs.VideoNode:
     """Removes distortions or wobble (TMT model) through vs-mlrt's TensorRT plugin.
 
     clip: RGBH.
@@ -206,6 +211,7 @@ def undistort(clip: vs.VideoNode, temp_window: int = 10, window_overlap: int = 0
     overlap: overlap between tiles, at most half the tile size.
     model_folder: folder with the undistort ONNX files; default <vs-mlrt plugin folder>/models/undistort.
     engine_folder: TensorRT engine folder; default <model_folder>/engines.
+    device_id: GPU index for building the engine and the inference, 0 is the first one.
     """
     if not isinstance(clip, vs.VideoNode):
         raise TypeError("vs_undistort_mlrt: Clip must be a vapoursynth clip.")
@@ -223,6 +229,8 @@ def undistort(clip: vs.VideoNode, temp_window: int = 10, window_overlap: int = 0
         raise TypeError("vs_undistort_mlrt: Tiles must be an integer.")
     if not isinstance(overlap, int) or isinstance(overlap, bool) or overlap < 0:
         raise ValueError("vs_undistort_mlrt: Overlap must be a non-negative integer.")
+    if not isinstance(device_id, int) or isinstance(device_id, bool) or device_id < 0:
+        raise ValueError("vs_undistort_mlrt: device_id must be a non-negative integer.")
     if not isinstance(interpolation, str) or interpolation.lower() not in MODEL_FILES:
         raise ValueError("vs_undistort_mlrt: Interpolation must be 'bilinear' or 'bicubic'.")
     interpolation = interpolation.lower()
@@ -252,7 +260,7 @@ def undistort(clip: vs.VideoNode, temp_window: int = 10, window_overlap: int = 0
 
     overlap_clip = _insert_overlaps(clip, temp_window, window_overlap)
     stacked = _tensorrt_inference(_get_window(overlap_clip, temp_window), os.path.join(model_dir, MODEL_FILES[interpolation]), engine_dir,
-                                  temp_window, tile_w, tile_h, overlap, tiles, interpolation, flex_out_prop)
+                                  temp_window, tile_w, tile_h, overlap, tiles, interpolation, flex_out_prop, device_id)
 
     # the model returns temp_window RGB frames as planes of one frame
     carrier = stacked["clip"]
