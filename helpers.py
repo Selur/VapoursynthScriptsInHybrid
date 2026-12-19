@@ -167,7 +167,7 @@ def f3kdb_function(name: str) -> Callable[..., Any]:
 # Default order for tool_function() and the functions whose name differs between implementations.
 _FUNCTION_ORDER = {
     'rg': ('zsmooth', 'rgvs'), 'fluxsmooth': ('zsmooth', 'flux'), 'tmedian': ('zsmooth', 'tmedian'),
-    'dctfilter': ('oxidctf', 'zsmooth', 'dctf'), 'boxblur': ('vszip', 'std'), 'limiter': ('vszip', 'std'),
+    'dctfilter': ('dctf', 'zsmooth', 'oxidctf'), 'boxblur': ('vszip', 'std'), 'limiter': ('vszip', 'std'),
     'hysteresis': ('hysteresis', 'misc'), 'grain': ('noise', 'grain'), 'fft3d': ('neo_fft', 'neo_fft3d', 'fft3dfilter'),
     # New families from neo-smo
     'repair': ('neo_smo',),
