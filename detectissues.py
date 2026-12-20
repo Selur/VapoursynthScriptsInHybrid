@@ -20,7 +20,7 @@ import vapoursynth as vs
 
 core = vs.core
 
-VERSION = '1.14'
+VERSION = '1.15'
 PREFIX = 'DETECT '
 PROGRESS_INTERVAL = 0.5
 
