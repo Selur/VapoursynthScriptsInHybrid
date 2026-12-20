@@ -1336,33 +1336,35 @@ def _roundtrip(clip: vs.VideoNode, kernel: int, width: int, height: Height) -> v
 
 
 def _descale_errors(clip: vs.VideoNode, combos: Sequence[Tuple[int, int, Height]], length: int, progress: Progress = None,
-                    phase: str = '') -> List[Dict[Tuple[int, int, Height], float]]:
-    '''Round-trip error per (kernel, width, height) for each decodable frame.'''
+                    phase: str = '', area: Optional[Sequence[int]] = None) -> List[Dict[Tuple[int, int, Height], float]]:
+    '''Round-trip error per (kernel, width, height) for each decodable frame; the whole frame is descaled, area (left, top,
+    right, bottom) only leaves borders out of the error.'''
     keys = {(k, w, h): ('K%d_%d_' % (k, w) + ('%gf%d' % h if isinstance(h, tuple) else '%d' % h)).replace('.', 'p')
             for k, w, h in combos}
+    inner = _crop(clip, area)
     stats: List[Tuple[vs.VideoNode, List[str]]] = []
     for (k, w, h), key in keys.items():
-        stats.append((core.std.PlaneStats(clip, _roundtrip(clip, k, w, h), prop=key), [key + 'Diff']))
+        stats.append((core.std.PlaneStats(inner, _crop(_roundtrip(clip, k, w, h), area), prop=key), [key + 'Diff']))
     rows = _collect(length, stats, progress, phase)
     return [{c: row[key + 'Diff'] for c, key in keys.items()} for row in rows if row]
 
 
 def _fraction(clip: vs.VideoNode, rows: List[Dict[Tuple[int, int, Height], float]], kernel: int, height: int,
-              length: int) -> Tuple[Height, int, List[Dict[Tuple[int, int, Height], float]]]:
+              length: int, area: Optional[Sequence[int]] = None) -> Tuple[Height, int, List[Dict[Tuple[int, int, Height], float]]]:
     '''The fractional height around height whose error is clearly below the integer one, with its best kernel.
 
     Both frame heights above a fractional size are tried: they differ in the phase of the native pixel grid.'''
     width = clip.width
     steps: List[Height] = [(t, f) for t in (height + i / NATIVE_STEPS for i in range(-NATIVE_STEPS, NATIVE_STEPS + 1)
                                             if i % NATIVE_STEPS) for f in (int(math.ceil(t)), int(math.ceil(t)) + 1)]
-    fine = _descale_errors(clip, [(kernel, width, t) for t in steps], length)
+    fine = _descale_errors(clip, [(kernel, width, t) for t in steps], length, area=area)
     if not fine or len(fine) != len(rows):
         return height, kernel, rows
     best = min(steps, key=lambda t: statistics.median(row[(kernel, width, t)] for row in fine))
     if statistics.median(row[(kernel, width, best)] for row in fine) > \
             (1 - NATIVE_GAIN) * statistics.median(row[(kernel, width, height)] for row in rows):
         return height, kernel, rows
-    at = _descale_errors(clip, [(k, width, best) for k in range(len(KERNELS))], length)
+    at = _descale_errors(clip, [(k, width, best) for k in range(len(KERNELS))], length, area=area)
     if not at or len(at) != len(rows):
         return height, kernel, rows
     merged = [{**row, **extra} for row, extra in zip(rows, at)]
@@ -1393,32 +1395,35 @@ def detect_native_resolution(clip: vs.VideoNode, frames: Optional[Sequence[int]]
     if not _has('descale'):
         return _unavailable('nativeResolution', 'descale')
     clip = _prepare(clip)
-    y = _crop(_raw(clip), crop)
+    # the Descale step works on the whole frame: heights refer to it, a crop only keeps borders out of the error
+    y = _raw(clip)
+    area = [int(v) for v in crop] if crop and _crop(y, crop) is not y else None
     width, height = y.width, y.height
     lo, hi = int(height * 0.4), int(height * 0.95) - NATIVE_OFF
     if hi <= lo:
         return _result('nativeResolution', 'skipped', 'too small: %dx%d' % (width, height))
     candidates = _frames(clip, frames, samples, skip)
-    detail = _collect(len(candidates), [(core.std.PlaneStats(core.std.Sobel(_splice(y, candidates)), prop='E'), ['EAverage'])])
+    detail = _collect(len(candidates), [(core.std.PlaneStats(core.std.Sobel(_crop(_splice(y, candidates), area)), prop='E'), ['EAverage'])])
     ranked = sorted((v['EAverage'], n) for n, v in zip(candidates, detail) if v)
     picked = sorted(n for _, n in ranked[-5:])
     ys = _splice(y, picked)
     scan = [(k, width, h) for k in NATIVE_SCAN for h in range(lo - NATIVE_OFF, hi + NATIVE_OFF + 1)]
-    rows = _descale_errors(ys, scan, len(picked), progress, 'nativeResolution')
+    rows = _descale_errors(ys, scan, len(picked), progress, 'nativeResolution', area)
     if not rows:
         return _result('nativeResolution', 'failed', 'no decodable frame')
     votes = [min((_valley(row, k, width, h, NATIVE_OFF), h) for k in NATIVE_SCAN for h in range(lo, hi + 1)) for row in rows]
     heights = sorted({h for _, h in votes}, key=lambda h: (-sum(1 for _, v in votes if v == h), min(r for r, v in votes if v == h)))
     heights = heights[:NATIVE_CANDIDATES]
     near = sorted({(k, width, t) for h in heights for k in range(len(KERNELS)) for t in (h - NATIVE_OFF, h, h + NATIVE_OFF)})
-    rows = _descale_errors(ys, near, len(picked))
+    rows = _descale_errors(ys, near, len(picked), area=area)
     if not rows:
         return _result('nativeResolution', 'failed', 'no decodable frame')
     yt = core.std.Transpose(ys)
+    area_t = [area[1], area[0], area[3], area[2]] if area else None  # columns become rows
     found: List[Dict[str, Any]] = []
     for h in heights:
         errors = sorted((statistics.median(row[(k, width, h)] for row in rows), k) for k in range(len(KERNELS)))
-        hf, k, scored = _fraction(ys, rows, errors[0][1], h, len(picked))
+        hf, k, scored = _fraction(ys, rows, errors[0][1], h, len(picked), area)
         errors = sorted((statistics.median(row[(j, width, hf)] for row in scored), j) for j in range(len(KERNELS)))
         depth = statistics.median(row[(k, width, hf)] / max(min(row[(k, width, h - NATIVE_OFF)], row[(k, width, h + NATIVE_OFF)]), 1e-12)
                                   for row in scored)
@@ -1430,7 +1435,7 @@ def detect_native_resolution(clip: vs.VideoNode, frames: Optional[Sequence[int]]
         native_width, width_depth = width, None
         if widths:
             cols = _descale_errors(yt, sorted({(k, height, t) for w in widths for t in (w - 2 * NATIVE_OFF, w, w + 2 * NATIVE_OFF)}),
-                                   len(picked))
+                                   len(picked), area=area_t)
             if cols:
                 best_width = min(widths, key=lambda w: statistics.median(col[(k, height, w)] for col in cols))
                 width_depth = statistics.median(_valley(col, k, height, best_width, 2 * NATIVE_OFF) for col in cols)
