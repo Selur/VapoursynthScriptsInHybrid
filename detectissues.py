@@ -14,7 +14,7 @@ import runpy
 import statistics
 import sys
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import vapoursynth as vs
 
@@ -1316,23 +1316,58 @@ NATIVE_OFF = 8
 NATIVE_VALLEY = 0.5
 NATIVE_WEAK = 0.75
 NATIVE_CANDIDATES = 3
+NATIVE_STEPS = 8      # fractional heights in steps of 1/8 line, up to one line around the integer height
+NATIVE_GAIN = 0.1     # a fractional height must lower the error by this share against the integer height
 
 
-def _roundtrip(clip: vs.VideoNode, kernel: int, width: int, height: int) -> vs.VideoNode:
+Height = Union[int, Tuple[float, int]]  # an integer height, or a fractional one centred in a frame of the given height
+
+
+def _roundtrip(clip: vs.VideoNode, kernel: int, width: int, height: Height) -> vs.VideoNode:
+    '''Descale and back; a fractional height is the centred window of its frame height.'''
     _, func, args = KERNELS[kernel]
-    small = getattr(core.descale, 'De' + func.lower())(clip, width, height, **args)
+    args = dict(args)
+    frame = height
+    if isinstance(height, tuple):
+        size, frame = height
+        args.update(src_top=(frame - size) / 2, src_height=size)
+    small = getattr(core.descale, 'De' + func.lower())(clip, width, frame, **args)
     return getattr(core.descale, func)(small, clip.width, clip.height, **args)
 
 
-def _descale_errors(clip: vs.VideoNode, combos: Sequence[Tuple[int, int, int]], length: int, progress: Progress = None,
-                    phase: str = '') -> List[Dict[Tuple[int, int, int], float]]:
+def _descale_errors(clip: vs.VideoNode, combos: Sequence[Tuple[int, int, Height]], length: int, progress: Progress = None,
+                    phase: str = '') -> List[Dict[Tuple[int, int, Height], float]]:
     '''Round-trip error per (kernel, width, height) for each decodable frame.'''
+    keys = {(k, w, h): ('K%d_%d_' % (k, w) + ('%gf%d' % h if isinstance(h, tuple) else '%d' % h)).replace('.', 'p')
+            for k, w, h in combos}
     stats: List[Tuple[vs.VideoNode, List[str]]] = []
-    for k, w, h in combos:
-        key = 'K%d_%d_%d' % (k, w, h)
+    for (k, w, h), key in keys.items():
         stats.append((core.std.PlaneStats(clip, _roundtrip(clip, k, w, h), prop=key), [key + 'Diff']))
     rows = _collect(length, stats, progress, phase)
-    return [{c: row['K%d_%d_%dDiff' % c] for c in combos} for row in rows if row]
+    return [{c: row[key + 'Diff'] for c, key in keys.items()} for row in rows if row]
+
+
+def _fraction(clip: vs.VideoNode, rows: List[Dict[Tuple[int, int, Height], float]], kernel: int, height: int,
+              length: int) -> Tuple[Height, int, List[Dict[Tuple[int, int, Height], float]]]:
+    '''The fractional height around height whose error is clearly below the integer one, with its best kernel.
+
+    Both frame heights above a fractional size are tried: they differ in the phase of the native pixel grid.'''
+    width = clip.width
+    steps: List[Height] = [(t, f) for t in (height + i / NATIVE_STEPS for i in range(-NATIVE_STEPS, NATIVE_STEPS + 1)
+                                            if i % NATIVE_STEPS) for f in (int(math.ceil(t)), int(math.ceil(t)) + 1)]
+    fine = _descale_errors(clip, [(kernel, width, t) for t in steps], length)
+    if not fine or len(fine) != len(rows):
+        return height, kernel, rows
+    best = min(steps, key=lambda t: statistics.median(row[(kernel, width, t)] for row in fine))
+    if statistics.median(row[(kernel, width, best)] for row in fine) > \
+            (1 - NATIVE_GAIN) * statistics.median(row[(kernel, width, height)] for row in rows):
+        return height, kernel, rows
+    at = _descale_errors(clip, [(k, width, best) for k in range(len(KERNELS))], length)
+    if not at or len(at) != len(rows):
+        return height, kernel, rows
+    merged = [{**row, **extra} for row, extra in zip(rows, at)]
+    k = min(range(len(KERNELS)), key=lambda k: statistics.median(row[(k, width, best)] for row in merged))
+    return best, k, merged
 
 
 def _valley(row: Dict[Tuple[int, int, int], float], k: int, w: int, size: int, step: int) -> float:
@@ -1352,8 +1387,9 @@ def detect_native_resolution(clip: vs.VideoNode, frames: Optional[Sequence[int]]
                              progress: Progress = None) -> Dict[str, Any]:
     '''Upscaled sources: a height whose descale round trip error is far below the error 8 lines above and below.
 
-    Every height is scanned vertically with two kernels; the candidate heights get the kernel with the lowest error, then the
-    width with that kernel horizontally around the width of the aspect ratio (none: the descale keeps the width).'''
+    Every height is scanned vertically with two kernels; the candidate heights get the kernel with the lowest error and a
+    fractional height when one is clearly better, then the width with that kernel horizontally around the width of the
+    aspect ratio (none: the descale keeps the width).'''
     if not _has('descale'):
         return _unavailable('nativeResolution', 'descale')
     clip = _prepare(clip)
@@ -1382,11 +1418,14 @@ def detect_native_resolution(clip: vs.VideoNode, frames: Optional[Sequence[int]]
     found: List[Dict[str, Any]] = []
     for h in heights:
         errors = sorted((statistics.median(row[(k, width, h)] for row in rows), k) for k in range(len(KERNELS)))
-        k = errors[0][1]
-        depth = statistics.median(_valley(row, k, width, h, NATIVE_OFF) for row in rows)
+        hf, k, scored = _fraction(ys, rows, errors[0][1], h, len(picked))
+        errors = sorted((statistics.median(row[(j, width, hf)] for row in scored), j) for j in range(len(KERNELS)))
+        depth = statistics.median(row[(k, width, hf)] / max(min(row[(k, width, h - NATIVE_OFF)], row[(k, width, h + NATIVE_OFF)]), 1e-12)
+                                  for row in scored)
         count = sum(1 for _, v in votes if v == h)
         grade = 'clear' if depth < valley and count >= max(3, len(rows) - 1) else 'weak' if depth < NATIVE_WEAK else 'none'
-        aspect = int(round(h * width / height / 2)) * 2
+        native_height = hf[0] if isinstance(hf, tuple) else hf
+        aspect = int(round(native_height * width / height / 2)) * 2
         widths = [w for w in range(aspect - NATIVE_OFF, aspect + NATIVE_OFF + 1, 2) if 2 * NATIVE_OFF < w < width - 2 * NATIVE_OFF]
         native_width, width_depth = width, None
         if widths:
@@ -1397,10 +1436,13 @@ def detect_native_resolution(clip: vs.VideoNode, frames: Optional[Sequence[int]]
                 width_depth = statistics.median(_valley(col, k, height, best_width, 2 * NATIVE_OFF) for col in cols)
                 if width_depth < NATIVE_WEAK:
                     native_width = best_width
-        entry = {'width': native_width, 'height': h, 'depth': round(depth, 3), 'votes': count, 'frames': len(rows), 'grade': grade,
+        entry = {'width': native_width, 'height': round(native_height, 3) if isinstance(hf, tuple) else h, 'depth': round(depth, 3),
+                 'votes': count, 'frames': len(rows), 'grade': grade,
                  'next': KERNELS[errors[1][1]][0], 'margin': round(errors[1][0] / max(errors[0][0], 1e-12) - 1, 3)}
         entry.update(_kernel_args(k))
         entry['name'] = KERNELS[k][0]
+        if isinstance(hf, tuple):
+            entry['baseHeight'] = hf[1]
         if width_depth is not None:
             entry['widthDepth'] = round(width_depth, 3)
         found.append(entry)
@@ -1408,8 +1450,8 @@ def detect_native_resolution(clip: vs.VideoNode, frames: Optional[Sequence[int]]
     findings: List[Dict[str, Any]] = []
     best = found[0] if found else None
     if best and best['grade'] == 'clear':
-        args = {key: best[key] for key in ('width', 'height', 'kernel', 'b', 'c', 'taps') if key in best}
-        size = '%dx%d' % (best['width'], best['height']) if best['width'] != width else 'height %d' % best['height']
+        args = {key: best[key] for key in ('width', 'height', 'baseHeight', 'kernel', 'b', 'c', 'taps') if key in best}
+        size = '%dx%g' % (best['width'], best['height']) if best['width'] != width else 'height %g' % best['height']
         findings.append(_finding('upscaled', 0.5, [[0, clip.num_frames - 1]], picked, best['depth'],
                                  'descale to %s with %s leaves %.0f%% of the error 8 lines off in %d of %d frames; %s is %.0f%% worse' %
                                  (size, best['name'], best['depth'] * 100, best['votes'], best['frames'], best['next'], best['margin'] * 100),
