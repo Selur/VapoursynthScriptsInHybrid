@@ -1298,63 +1298,124 @@ def detect_blended_fields(clip: vs.VideoNode, frames: Optional[Sequence[int]] = 
 
 # ---------------------------------------------------------------- k: native resolution
 
-KERNELS = [('bilinear', 'Debilinear', 'Bilinear', {}, {}),
-           ('bicubic 1/3', 'Debicubic', 'Bicubic', {'b': 1 / 3, 'c': 1 / 3}, {'filter_param_a': 1 / 3, 'filter_param_b': 1 / 3}),
-           ('bicubic 0/0.5', 'Debicubic', 'Bicubic', {'b': 0, 'c': 0.5}, {'filter_param_a': 0, 'filter_param_b': 0.5}),
-           ('lanczos3', 'Delanczos', 'Lanczos', {'taps': 3}, {'filter_param_a': 3})]
-HEIGHTS = [480, 540, 576, 600, 630, 720, 810, 844, 855, 900, 960, 1080, 1440]
+# (name, function suffix of descale, arguments shared by the descaler and its upscaler)
+KERNELS = [('bilinear', 'Bilinear', {}),
+           ('bicubic 1/3', 'Bicubic', {'b': 1 / 3, 'c': 1 / 3}),
+           ('bicubic 0/0.5', 'Bicubic', {'b': 0, 'c': 0.5}),
+           ('bicubic 0/0', 'Bicubic', {'b': 0, 'c': 0}),
+           ('bicubic 0/0.6', 'Bicubic', {'b': 0, 'c': 0.6}),
+           ('bicubic 0.262/0.369', 'Bicubic', {'b': 0.262, 'c': 0.369}),
+           ('lanczos2', 'Lanczos', {'taps': 2}),
+           ('lanczos3', 'Lanczos', {'taps': 3}),
+           ('lanczos4', 'Lanczos', {'taps': 4}),
+           ('spline16', 'Spline16', {}),
+           ('spline36', 'Spline36', {}),
+           ('spline64', 'Spline64', {})]
+NATIVE_SCAN = (0, 7)  # bilinear and lanczos3: a soft and a sharp kernel locate the height
+NATIVE_OFF = 8
+NATIVE_VALLEY = 0.5
+NATIVE_WEAK = 0.75
+NATIVE_CANDIDATES = 3
+
+
+def _roundtrip(clip: vs.VideoNode, kernel: int, width: int, height: int) -> vs.VideoNode:
+    _, func, args = KERNELS[kernel]
+    small = getattr(core.descale, 'De' + func.lower())(clip, width, height, **args)
+    return getattr(core.descale, func)(small, clip.width, clip.height, **args)
+
+
+def _descale_errors(clip: vs.VideoNode, combos: Sequence[Tuple[int, int, int]], length: int, progress: Progress = None,
+                    phase: str = '') -> List[Dict[Tuple[int, int, int], float]]:
+    '''Round-trip error per (kernel, width, height) for each decodable frame.'''
+    stats: List[Tuple[vs.VideoNode, List[str]]] = []
+    for k, w, h in combos:
+        key = 'K%d_%d_%d' % (k, w, h)
+        stats.append((core.std.PlaneStats(clip, _roundtrip(clip, k, w, h), prop=key), [key + 'Diff']))
+    rows = _collect(length, stats, progress, phase)
+    return [{c: row['K%d_%d_%dDiff' % c] for c in combos} for row in rows if row]
+
+
+def _valley(row: Dict[Tuple[int, int, int], float], k: int, w: int, size: int, step: int) -> float:
+    '''Error at size against the lower error step lines below or above it.'''
+    return row[(k, w, size)] / max(min(row[(k, w, size - step)], row[(k, w, size + step)]), 1e-12)
+
+
+def _kernel_args(k: int) -> Dict[str, Any]:
+    _, func, args = KERNELS[k]
+    out: Dict[str, Any] = {'kernel': func.lower()}
+    out.update({key: round(value, 4) for key, value in args.items()})
+    return out
 
 
 def detect_native_resolution(clip: vs.VideoNode, frames: Optional[Sequence[int]] = None, samples: int = 30, skip: float = 0.03,
-                             crop: Optional[Sequence[int]] = None, valley: float = 0.5,
+                             crop: Optional[Sequence[int]] = None, valley: float = NATIVE_VALLEY,
                              progress: Progress = None) -> Dict[str, Any]:
-    '''Upscaled sources: a height and kernel whose descale/rescale error is far below the error 8 lines above and below.'''
+    '''Upscaled sources: a height whose descale round trip error is far below the error 8 lines above and below.
+
+    Every height is scanned vertically with two kernels; the candidate heights get the kernel with the lowest error, then the
+    width with that kernel horizontally around the width of the aspect ratio (none: the descale keeps the width).'''
     if not _has('descale'):
         return _unavailable('nativeResolution', 'descale')
     clip = _prepare(clip)
     y = _crop(_raw(clip), crop)
-    heights = [h for h in HEIGHTS if y.height * 0.4 < h and h + 8 < y.height * 0.95]
-    if not heights:
-        return _result('nativeResolution', 'skipped', 'no candidate height below %d' % y.height)
+    width, height = y.width, y.height
+    lo, hi = int(height * 0.4), int(height * 0.95) - NATIVE_OFF
+    if hi <= lo:
+        return _result('nativeResolution', 'skipped', 'too small: %dx%d' % (width, height))
     candidates = _frames(clip, frames, samples, skip)
     detail = _collect(len(candidates), [(core.std.PlaneStats(core.std.Sobel(_splice(y, candidates)), prop='E'), ['EAverage'])])
     ranked = sorted((v['EAverage'], n) for n, v in zip(candidates, detail) if v)
     picked = sorted(n for _, n in ranked[-5:])
     ys = _splice(y, picked)
-    stats: List[Tuple[vs.VideoNode, List[str]]] = []
-    tested = sorted({t for h in heights for t in (h - 8, h, h + 8)})
-    for k, (_, descaler, rescaler, dargs, rargs) in enumerate(KERNELS):
-        for h in tested:
-            w = int(round(h * y.width / y.height / 2)) * 2
-            small = getattr(core.descale, descaler)(ys, w, h, **dargs)
-            back = getattr(core.resize, rescaler)(small, y.width, y.height, **rargs)
-            key = 'K%d_%d' % (k, h)
-            stats.append((core.std.PlaneStats(ys, back, prop=key), [key + 'Diff']))
-    values = [v for v in _collect(len(picked), stats, progress, 'nativeResolution') if v]
-    votes: List[Tuple[int, int]] = []
-    depth: List[float] = []
-    for v in values:
-        best = None
-        for k in range(len(KERNELS)):
-            for h in heights:
-                error = v['K%d_%dDiff' % (k, h)]
-                around = min(v['K%d_%dDiff' % (k, h - 8)], v['K%d_%dDiff' % (k, h + 8)])
-                ratio = error / max(around, 1e-9)
-                if best is None or ratio < best[2]:
-                    best = (k, h, ratio)
-        if best and best[2] < valley:
-            votes.append((best[0], best[1]))
-            depth.append(best[2])
+    scan = [(k, width, h) for k in NATIVE_SCAN for h in range(lo - NATIVE_OFF, hi + NATIVE_OFF + 1)]
+    rows = _descale_errors(ys, scan, len(picked), progress, 'nativeResolution')
+    if not rows:
+        return _result('nativeResolution', 'failed', 'no decodable frame')
+    votes = [min((_valley(row, k, width, h, NATIVE_OFF), h) for k in NATIVE_SCAN for h in range(lo, hi + 1)) for row in rows]
+    heights = sorted({h for _, h in votes}, key=lambda h: (-sum(1 for _, v in votes if v == h), min(r for r, v in votes if v == h)))
+    heights = heights[:NATIVE_CANDIDATES]
+    near = sorted({(k, width, t) for h in heights for k in range(len(KERNELS)) for t in (h - NATIVE_OFF, h, h + NATIVE_OFF)})
+    rows = _descale_errors(ys, near, len(picked))
+    if not rows:
+        return _result('nativeResolution', 'failed', 'no decodable frame')
+    yt = core.std.Transpose(ys)
+    found: List[Dict[str, Any]] = []
+    for h in heights:
+        errors = sorted((statistics.median(row[(k, width, h)] for row in rows), k) for k in range(len(KERNELS)))
+        k = errors[0][1]
+        depth = statistics.median(_valley(row, k, width, h, NATIVE_OFF) for row in rows)
+        count = sum(1 for _, v in votes if v == h)
+        grade = 'clear' if depth < valley and count >= max(3, len(rows) - 1) else 'weak' if depth < NATIVE_WEAK else 'none'
+        aspect = int(round(h * width / height / 2)) * 2
+        widths = [w for w in range(aspect - NATIVE_OFF, aspect + NATIVE_OFF + 1, 2) if 2 * NATIVE_OFF < w < width - 2 * NATIVE_OFF]
+        native_width, width_depth = width, None
+        if widths:
+            cols = _descale_errors(yt, sorted({(k, height, t) for w in widths for t in (w - 2 * NATIVE_OFF, w, w + 2 * NATIVE_OFF)}),
+                                   len(picked))
+            if cols:
+                best_width = min(widths, key=lambda w: statistics.median(col[(k, height, w)] for col in cols))
+                width_depth = statistics.median(_valley(col, k, height, best_width, 2 * NATIVE_OFF) for col in cols)
+                if width_depth < NATIVE_WEAK:
+                    native_width = best_width
+        entry = {'width': native_width, 'height': h, 'depth': round(depth, 3), 'votes': count, 'frames': len(rows), 'grade': grade,
+                 'next': KERNELS[errors[1][1]][0], 'margin': round(errors[1][0] / max(errors[0][0], 1e-12) - 1, 3)}
+        entry.update(_kernel_args(k))
+        entry['name'] = KERNELS[k][0]
+        if width_depth is not None:
+            entry['widthDepth'] = round(width_depth, 3)
+        found.append(entry)
+    found.sort(key=lambda c: ({'clear': 0, 'weak': 1, 'none': 2}[c['grade']], c['depth']))
     findings: List[Dict[str, Any]] = []
-    if votes:
-        (k, h), count = max(((key, votes.count(key)) for key in set(votes)), key=lambda item: item[1])
-        if count >= max(3, len(values) - 1):
-            findings.append(_finding('upscaled', 0.5, [[0, clip.num_frames - 1]], picked, statistics.median(depth),
-                                     'descale to height %d with %s leaves %.0f%% of the error 8 lines off in %d of %d frames' %
-                                     (h, KERNELS[k][0], statistics.median(depth) * 100, count, len(values)),
-                                     region={'height': h, 'kernel': KERNELS[k][0]},
-                                     fix={'kind': 'descale', 'args': {'height': h, 'kernel': KERNELS[k][0]}}))
-    return _result('nativeResolution', frames=len(values), findings=findings)
+    best = found[0] if found else None
+    if best and best['grade'] == 'clear':
+        args = {key: best[key] for key in ('width', 'height', 'kernel', 'b', 'c', 'taps') if key in best}
+        size = '%dx%d' % (best['width'], best['height']) if best['width'] != width else 'height %d' % best['height']
+        findings.append(_finding('upscaled', 0.5, [[0, clip.num_frames - 1]], picked, best['depth'],
+                                 'descale to %s with %s leaves %.0f%% of the error 8 lines off in %d of %d frames; %s is %.0f%% worse' %
+                                 (size, best['name'], best['depth'] * 100, best['votes'], best['frames'], best['next'], best['margin'] * 100),
+                                 region={'width': best['width'], 'height': best['height'], 'kernel': best['name']},
+                                 fix={'kind': 'descale', 'args': args}))
+    return _result('nativeResolution', frames=len(rows), findings=findings, candidates=[c for c in found if c['grade'] != 'none'])
 
 
 # ---------------------------------------------------------------- p: static overlays
