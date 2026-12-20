@@ -1457,7 +1457,8 @@ def detect_native_resolution(clip: vs.VideoNode, frames: Optional[Sequence[int]]
                                  (size, best['name'], best['depth'] * 100, best['votes'], best['frames'], best['next'], best['margin'] * 100),
                                  region={'width': best['width'], 'height': best['height'], 'kernel': best['name']},
                                  fix={'kind': 'descale', 'args': args}))
-    return _result('nativeResolution', frames=len(rows), findings=findings, candidates=[c for c in found if c['grade'] != 'none'])
+    return _result('nativeResolution', frames=len(rows), findings=findings, candidates=[c for c in found if c['grade'] != 'none'],
+                   sampled=picked)
 
 
 # ---------------------------------------------------------------- p: static overlays
