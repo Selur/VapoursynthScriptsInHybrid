@@ -1654,7 +1654,7 @@ class MotionVectors:
         ns = self._legacy_ns(clip)
         return ns.SCDetection(clip, vectors, thscd1=thscd1, thscd2=thscd2)
 
-    # -- Depan family (integer-only in both mvtools and mvutensils; mvgpu has none) ---------
+    # -- Depan family (float only with mvutensils 11 or newer, mvtools takes integer clips; mvgpu has none) ---------
 
     def DepanEstimate(self, clip: vs.VideoNode, trust: float = 4.0, winx: int = 0, winy: int = 0, wleft: int = -1, wtop: int = -1,
                        dxmax: int = -1, dymax: int = -1, zoommax: float = 0.0, stab: float = 1.0, pixaspect: float = 1.0,

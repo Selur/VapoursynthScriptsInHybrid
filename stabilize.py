@@ -9,6 +9,9 @@ from helpers import _EXPR_VARIABLES, expr_backend, get_expr, pick_tool, tool_fun
 
 def _stab_expand_luma(clip: vs.VideoNode, luma_exp: int) -> vs.VideoNode:
     # luma expansion for the motion estimation only (Stab3s Luma_Exp): 1 = limited -> full levels, 2 = AutoAdjust
+    if luma_exp and clip.format.sample_type == vs.FLOAT:
+        # both work on integer samples; the estimate takes a 16 bit copy, the compensated clip stays float
+        clip = core.resize.Point(clip, format=clip.format.replace(sample_type=vs.INTEGER, bits_per_sample=16))
     if luma_exp == 1:
         shift = clip.format.bits_per_sample - 8
         return core.std.Levels(clip, min_in=16 << shift, max_in=235 << shift, min_out=0, max_out=(1 << clip.format.bits_per_sample) - 1, planes=[0])
@@ -21,12 +24,13 @@ def _stab_expand_luma(clip: vs.VideoNode, luma_exp: int) -> vs.VideoNode:
     return clip
 
 
-def _stab_fix_false_positives(stabilized: vs.VideoNode, measured: vs.VideoNode, clp: vs.VideoNode, dxmax: int, thick: float,
+def _stab_fix_false_positives(stabilized: vs.VideoNode, covered: vs.VideoNode, clp: vs.VideoNode, dxmax: int, thick: float,
                               tools: Optional[Mapping[str, str]]) -> vs.VideoNode:
-    # Stab3s FixFalPos: a frame whose edge strip (2*dxmax wide) of `measured` holds a black border wider than `thick` px is replaced by the source frame
+    # Stab3s FixFalPos: a frame whose edge strip (2*dxmax wide) holds an uncovered border wider than `thick` px is replaced by the source frame.
+    # `covered` is the compensated white mask (0 = left black by the compensation): it tells the border from black content in every format.
     if pick_tool(tools, 'planestats', ('vszip',), lambda name: hasattr(core, 'vszip')) != 'vszip':
         raise vs.Error('Stab: fixfalpos needs vszip (PlaneMinMax)')
-    luma = core.std.ShufflePlanes(measured, 0, vs.GRAY)
+    luma = covered
     width, height = luma.width, luma.height
     strip = dxmax * 2
     if strip <= 2 or strip >= min(width, height):
@@ -42,11 +46,16 @@ def _stab_fix_false_positives(stabilized: vs.VideoNode, measured: vs.VideoNode, 
     return core.std.FrameEval(stabilized, select, prop_src=stats, clip_src=[stabilized, clp])
 
 
-def _stab_border_mask(compensate_input: vs.VideoNode, depan: Any, mdata: vs.VideoNode, compensate_args: Dict[str, Any]) -> vs.VideoNode:
-    # GRAY8 mask of the area the compensation left uncovered (255), like DePan's alpha with alphainvert=true in Stab3s
+def _stab_compensated_white(compensate_input: vs.VideoNode, depan: Any, mdata: vs.VideoNode, compensate_args: Dict[str, Any],
+                            mirror: int) -> vs.VideoNode:
+    # white GRAY8 clip moved like the stabilized clip: 255 where the frame still covers, 0 where the compensation left the border black
     white = core.std.BlankClip(compensate_input, format=vs.GRAY8, color=255, keep=True)
-    shifted = depan.DepanCompensate(white, data=mdata, **dict(compensate_args, mirror=0))[::2]
-    return core.std.Expr(shifted, 'x 255 < 255 0 ?')
+    return depan.DepanCompensate(white, data=mdata, **dict(compensate_args, mirror=mirror))[::2]
+
+
+def _stab_border_mask(covered: vs.VideoNode) -> vs.VideoNode:
+    # GRAY8 mask of the area the compensation left uncovered (255), like DePan's alpha with alphainvert=true in Stab3s
+    return core.std.Expr(covered, 'x 255 < 255 0 ?')
 
 
 def _stab_fill_borders(stabilized: vs.VideoNode, source: vs.VideoNode, mask: vs.VideoNode, tools: Optional[Mapping[str, str]]) -> vs.VideoNode:
@@ -78,6 +87,8 @@ def Stab(clp: vs.VideoNode, dxmax: int = 8, dymax: int = 8, mirror: int = 5, scd
         raise ValueError('Stab: fillborder must be 0 or 1')
     if fillborder and clp.format.color_family != vs.YUV:
         raise ValueError('Stab: fillborder needs a YUV clip')
+    if fillborder and clp.format.sample_type == vs.FLOAT:
+        raise ValueError('Stab: fillborder needs an integer clip (InpaintDelogo)')
     if prefilter is not None and (prefilter.format.id != clp.format.id or prefilter.width != clp.width
                                   or prefilter.height != clp.height or prefilter.num_frames != clp.num_frames):
         raise ValueError('Stab: prefilter must match the clip in format, size and length')
@@ -87,9 +98,14 @@ def Stab(clp: vs.VideoNode, dxmax: int = 8, dymax: int = 8, mirror: int = 5, scd
     source = clp
     pref = misc.SCDetect(clip=clp if prefilter is None else prefilter, threshold=0.25, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools)
 
-    focus2 = (tools or {}).get('temporalsoften') == 'focus2' and hasattr(core, 'focus2')
+    is_float = clp.format.sample_type == vs.FLOAT
+    focus2 = not is_float and (tools or {}).get('temporalsoften') == 'focus2' and hasattr(core, 'focus2')
     soften = None if focus2 else zsmooth_namespace(tools, 'temporalsoften', ('zsmooth',))
-    if focus2:
+    if is_float:
+        # threshold 255 makes TemporalSoften a plain average; zsmooth's float path does not average plainly at its maximum threshold 1.0
+        temp = core.std.AverageFrames(pref, weights=[1] * (2 * ts + 1), scenechange=True)
+        temp2 = core.std.AverageFrames(pref, weights=[1] * 3, scenechange=True)
+    elif focus2:
         # scenechange > 0 makes focus2 read the _SceneChangePrev/Next of SCDetect above, like zsmooth's -1
         temp = core.focus2.TemporalSoften2(pref, radius=ts, luma_threshold=255, chroma_threshold=255, scenechange=1, mode=2)
         temp2 = core.focus2.TemporalSoften2(pref, radius=1, luma_threshold=255, chroma_threshold=255, scenechange=1, mode=2)
@@ -114,18 +130,26 @@ def Stab(clp: vs.VideoNode, dxmax: int = 8, dymax: int = 8, mirror: int = 5, scd
 
     # mvutensils (https://github.com/myrsloik/mvutensils) carries the Depan family over from
     # mvtools largely unchanged: DePanEstimate -> DepanEstimate, DePan -> DepanCompensate, same
-    # parameter meanings. Neither this mvtools build nor mvutensils takes `range`: in depan that only widened the neighbourhood of
+    # parameter meanings. Float clips need mvutensils 11 or newer; mvtools takes integer clips only.
+    # Neither this mvtools build nor mvutensils takes `range`: in depan that only widened the neighbourhood of
     # frames estimated (and cached) per call, while frame n's own dx/dy still came solely from
     # the n-1 <-> n correlation, so dropping it does not change the estimate.
-    depan = core.mvu if pick_tool(tools, 'mv', ('mvutensils', 'mv')) == 'mvutensils' else core.mv
+    use_mvu = pick_tool(tools, 'mv', ('mvutensils', 'mv')) == 'mvutensils'
+    if is_float and not use_mvu:
+        raise vs.Error('Stab: float clips need mvutensils')
+    depan = core.mvu if use_mvu else core.mv
     mdata = depan.DepanEstimate(estimate_input, **estimate_args)
     stabilized = depan.DepanCompensate(compensate_input, data=mdata, **compensate_args)[::2]
 
     result = stabilized
+    covered = None
+    if fillborder or fixfalpos:
+        covered = _stab_compensated_white(compensate_input, depan, mdata, compensate_args, compensate_args['mirror'])
     if fillborder:
-        result = _stab_fill_borders(stabilized, source, _stab_border_mask(compensate_input, depan, mdata, compensate_args), tools)
+        # compensate_args['mirror'] is 0 with fillborder, so `covered` is the unmirrored coverage
+        result = _stab_fill_borders(stabilized, source, _stab_border_mask(covered), tools)
     if fixfalpos:
-        result = _stab_fix_false_positives(result, stabilized, source, dxmax, 3.0 if fillborder else 2.0, tools)
+        result = _stab_fix_false_positives(result, covered, source, dxmax, 3.0 if fillborder else 2.0, tools)
     return result
 
     
