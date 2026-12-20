@@ -106,9 +106,11 @@ def Stab(clp: vs.VideoNode, dxmax: int = 8, dymax: int = 8, mirror: int = 5, scd
         temp = core.std.AverageFrames(pref, weights=[1] * (2 * ts + 1), scenechange=True)
         temp2 = core.std.AverageFrames(pref, weights=[1] * 3, scenechange=True)
     elif focus2:
-        # scenechange > 0 makes focus2 read the _SceneChangePrev/Next of SCDetect above, like zsmooth's -1
-        temp = core.focus2.TemporalSoften2(pref, radius=ts, luma_threshold=255, chroma_threshold=255, scenechange=1, mode=2)
-        temp2 = core.focus2.TemporalSoften2(pref, radius=1, luma_threshold=255, chroma_threshold=255, scenechange=1, mode=2)
+        # scenechange > 0 makes focus2 read the _SceneChangePrev/Next of SCDetect above, like zsmooth's -1;
+        # its thresholds are on the sample scale, the maximum (a plain average) is 255 << (bits - 8)
+        top = 255 << (clp.format.bits_per_sample - 8)
+        temp = core.focus2.TemporalSoften2(pref, radius=ts, luma_threshold=top, chroma_threshold=top, scenechange=1, mode=2)
+        temp2 = core.focus2.TemporalSoften2(pref, radius=1, luma_threshold=top, chroma_threshold=top, scenechange=1, mode=2)
     elif soften:
         temp = getattr(core, soften).TemporalSoften(pref, radius=ts, threshold=[255], scenechange=-1, scalep=True)
         temp2 = getattr(core, soften).TemporalSoften(pref, radius=1, threshold=[255], scenechange=-1, scalep=True)

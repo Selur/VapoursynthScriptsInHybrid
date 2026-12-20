@@ -62,9 +62,11 @@ def _TemporalSoften(clip: "vs.VideoNode", radius: int, threshold: int) -> "vs.Vi
         # bit-depth scale, so pass scalep=True for automatic conversion.
         # scenechange=-1 reuses any _SceneChangePrev/Next props already on the clip.
         return core.zsmooth.TemporalSoften(clip, radius=radius, threshold=[threshold], scenechange=-1, scalep=True)
-    # Legacy fallback: luma_threshold=threshold, chroma disabled (0); focus2 reads the scene change props of SCDetect whenever scenechange > 0
+    # Legacy fallback: luma_threshold=threshold, chroma disabled (0); focus2 reads the scene change props of SCDetect whenever scenechange > 0.
+    # focus2 compares its thresholds with raw samples, so the 8-bit threshold is scaled to the bit depth.
     import misc
-    return core.focus2.TemporalSoften2(misc.SCDetect(clip, threshold=0.1), radius, threshold, 0, 32, 2)
+    scaled = threshold << (clip.format.bits_per_sample - 8)
+    return core.focus2.TemporalSoften2(misc.SCDetect(clip, threshold=0.1), radius, scaled, 0, 32, 2)
 
 
 # ---------------------------------------------------------------------------
