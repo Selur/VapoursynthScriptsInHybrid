@@ -81,10 +81,14 @@ def _wnnm(clip, tools, device):
 
 
 def _placebodeband(clip, tools, device):
-    # no placebodeband entry in helpers.TOOLS: the value is the namespace
+    # no placebodeband entry in helpers.TOOLS: the value is the namespace, vszip/vszipvk call vszip.DebandPlacebo
     value = tools['placebodeband']
     # libplacebo takes a plane bit mask, the vszip ports plane indices
     arguments = {'planes': 1 | 2 | 4} if value == 'placebo' else {'planes': [0, 1, 2]}
+    if value == 'vszip':
+        return core.vszip.DebandPlacebo(clip, iterations=2, threshold=4.0, radius=16.0, grain=0.0, **arguments)
+    if value == 'vszipvk':
+        return helpers.vszip_vk('DebandPlacebo')(clip, iterations=2, threshold=4.0, radius=16.0, grain=0.0, **arguments)
     if value != 'placebo' and device is not None:
         arguments['device_id'] = device
     # vsfeel rejects 8 bit; Hybrid's PlaceboDeband converts to 16 bit for it like this and downloads its GPU frames

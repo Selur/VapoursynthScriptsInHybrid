@@ -30,13 +30,13 @@ TOOLS: Dict[str, Dict[str, tuple]] = {
                        'nnedi3cl': ('nnedi3cl', None), 'znedi3': ('znedi3', None), 'nnedi3': ('nnedi3', None)},
     'eedi3':          {'eedi3vk2': ('eedi3vk2', 'EEDI3'), 'vszipcu': ('vszipcu', 'EEDI3'), 'vszipcl': ('vszipcl', 'EEDI3'),
                        'eedi3vk': ('eedi3vk', 'EEDI3'), 'eedi3cl': ('eedi3m', 'EEDI3CL'), 'vszip': ('vszip', 'EEDI3'),
-                       'eedi3m': ('eedi3m', 'EEDI3')},
+                       'eedi3m': ('eedi3m', 'EEDI3'), 'vszipvk': ('vszip', 'EEDI3')},
     'eedi2':          {'eedi2': ('eedi2', None), 'eedi2cuda': ('eedi2cuda', None)},
     'dfttest':        {'vszipcu': ('vszipcu', 'DFTTest'), 'dfttest2': ('dfttest2', None), 'dfttest2cpu': ('dfttest2_cpu', None),
                        'vsfeel': ('vsfeel', 'DFTTest'), 'neo_fft': ('neo_fft', 'DFTTest'), 'dfttest': ('dfttest', None)},
     'nlmeans':        {'vszip': ('vszip', 'NLMeans'), 'nlm_ispc': ('nlm_ispc', None), 'nlm_cuda': ('nlm_cuda', None),
                        'vszipcu': ('vszipcu', 'NLMeans'), 'vszipcl': ('vszipcl', 'NLMeans'), 'knlmvk': ('knlmvk', None),
-                       'knlm': ('knlm', None)},
+                       'knlm': ('knlm', None), 'vszipvk': ('vszip', 'NLMeans')},
     'bm3d':           {'bm3dcuda': ('bm3dcuda', None), 'bm3dhip': ('bm3dhip', None), 'bm3dmetal': ('bm3dmetal', None),
                        'bm3dvk2': ('bm3dvk2', None), 'bm3dvk': ('bm3dvk', None), 'vsfeel': ('vsfeel', 'BM3D'),
                        'bm3dcpu': ('bm3dcpu', None), 'bm3d': ('bm3d', None), 'vszip': ('vszip', 'BM3D')},
@@ -87,6 +87,8 @@ def tool_loaded(family: str, name: str) -> bool:
         return any(hasattr(core, ns) for ns in _DFTTEST2_NAMESPACES)
     if family == 'scd' and name == 'mv':
         return any(hasattr(core, ns) and hasattr(getattr(core, ns), 'SCDetection') for ns in ('mvu', 'mvgpu', 'mv'))
+    if name == 'vszipvk' and not hasattr(core.std, 'GPUUpload'):
+        return False
     if not hasattr(core, namespace):
         return False
     return function is None or hasattr(getattr(core, namespace), function)
@@ -507,6 +509,24 @@ def gpu_download(namespace: str, clip: vs.VideoNode) -> vs.VideoNode:
     return core.std.GPUDownload(clip) if namespace in _GPU_RESIDENT else clip
 
 
+def vszip_vk(function: str) -> Callable[..., vs.VideoNode]:
+    '''core.vszip.<function> on the Vulkan GPU (vszip 25+, VapourSynth R82+), returning CPU frames in the input format.
+
+    The clip and every clip argument are uploaded; the Vulkan backends take 8/16 bit integer, half and float only, so
+    other integer depths run at 16 bit.
+    '''
+    def to_gpu(clip: vs.VideoNode) -> vs.VideoNode:
+        if clip.format.sample_type == vs.INTEGER and clip.format.bits_per_sample not in (8, 16):
+            clip = core.resize.Point(clip, format=clip.format.replace(bits_per_sample=16))
+        return core.std.GPUUpload(clip)
+
+    def run(clip: vs.VideoNode, *args: Any, **kwargs: Any) -> vs.VideoNode:
+        kwargs = {key: to_gpu(value) if isinstance(value, vs.VideoNode) else value for key, value in kwargs.items()}
+        out = core.std.GPUDownload(getattr(core.vszip, function)(to_gpu(clip), *args, **kwargs))
+        return out if out.format.id == clip.format.id else core.resize.Point(out, format=clip.format.id)
+    return run
+
+
 def bilateral_port_args(namespace: str, sigma_spatial: float) -> Dict[str, Any]:
     '''Extra arguments for a GPU bilateral port: bilateralgpu_rtc fails with shared memory above radius 49 (radius ~ 3 * sigma_spatial).'''
     return {'use_shared_memory': False} if namespace == 'bilateralgpu_rtc' and 3 * sigma_spatial >= 49 else {}
@@ -852,13 +872,17 @@ def EEDI3(clip: vs.VideoNode, gpu: Optional[bool] = None, device: Optional[int] 
     (they always process every plane), and the CUDA/OpenCL ones no `mclip`. A call that uses one of
     those skips the implementations that cannot serve it, so the picture stays the same. A `planes`
     that names *all* planes is dropped instead: it asks for what those implementations do anyway.
-    tools['eedi3'] names the implementation to use ('eedi3cl' is eedi3m.EEDI3CL); `gpu` then has no effect.
+    tools['eedi3'] names the implementation to use ('eedi3cl' is eedi3m.EEDI3CL, 'vszipvk' vszip on the Vulkan GPU);
+    `gpu` then has no effect.
     '''
     kwargs = {k: v for k, v in kwargs.items() if v is not None}
     order = (_EEDI3_CPU + _EEDI3_GPU) if gpu is False else (_EEDI3_GPU + _EEDI3_CPU)
     by_name = {name: nf for name, nf in TOOLS['eedi3'].items()}
     names = [next(name for name, nf in by_name.items() if nf == pair) for pair in order]
-    name = pick_tool(tools, 'eedi3', names, lambda n: _eedi3_args(*by_name[n], clip, kwargs) is not None)
+    name = pick_tool(tools, 'eedi3', names, lambda n: (n != 'vszipvk' or tool_loaded('eedi3', n))
+                     and _eedi3_args(*by_name[n], clip, kwargs) is not None, candidates=names + ['vszipvk'])
+    if name == 'vszipvk':
+        return vszip_vk('EEDI3')(clip, **_eedi3_args('vszip', 'EEDI3', clip, kwargs))
     if name is not None:
         namespace, function = by_name[name]
         args = _eedi3_args(namespace, function, clip, kwargs)
@@ -1119,11 +1143,17 @@ def NLMeans(
     d, a, s, h, channels, wmode, wref and rclip mean the same everywhere. device_type exists in
     knlm alone, device_id in everything but vszip, nlm_ispc and knlmvk; a negative device_id means "the plugin
     picks" and is left out. tools['nlmeans'] names the implementation to use. vszip (CPU) needs vszip 24 or
-    newer. knlmvk (Vulkan, VapourSynth R80+) returns GPU-resident frames and is downloaded here.
+    newer, vszipvk (vszip on the Vulkan GPU) vszip 25 and VapourSynth R82. knlmvk (Vulkan, VapourSynth R80+)
+    returns GPU-resident frames and is downloaded here.
     """
     functions = dict(_NLMEANS_IMPLEMENTATIONS)
     namespace = pick_tool(tools, 'nlmeans', list(functions),
-                          lambda n: hasattr(core, n) and hasattr(getattr(core, n), functions[n]))
+                          lambda n: tool_loaded('nlmeans', n) if n == 'vszipvk'
+                          else hasattr(core, n) and hasattr(getattr(core, n), functions[n]),
+                          candidates=list(functions) + ['vszipvk'])
+    if namespace == 'vszipvk':
+        kwargs = {'d': d, 'a': a, 's': s, 'h': h, 'channels': channels, 'wmode': wmode, 'wref': wref, 'rclip': rclip}
+        return vszip_vk('NLMeans')(clip, **{key: value for key, value in kwargs.items() if value is not None})
     if namespace is not None:
         name = functions[namespace]
         kwargs = {'d': d, 'a': a, 's': s, 'h': h, 'channels': channels, 'wmode': wmode,
