@@ -326,7 +326,7 @@ def SmoothLevels(
         def _deband(clip: vs.VideoNode) -> vs.VideoNode:
             deband_in = EXPR(clip, expr=[deband_expr])
             if use_vszip:
-                out = core.vszip.Deband(deband_in, grain=[0, 0])
+                out = core.vszip.DebandF3K(deband_in, grain=[0, 0])
                 if out.format.bits_per_sample != bits:
                     fmt = core.query_video_format(
                         out.format.color_family, out.format.sample_type,

@@ -14,7 +14,7 @@ Plugin dependencies
 Required:
     core.edgemasks   – edge detection (Sobel operator)
                        https://github.com/HolyWu/VapourSynth-EdgeMasks
-    core.vszip       – vszip.Bilateral (edge-preserving blur) for MSmooth
+    core.vszip       – vszip.BilateralRecursive (edge-preserving blur) for MSmooth
                        https://github.com/dnjulek/vapoursynth-zip
                        (tools['bilateral'] picks bilateral or a GPU port instead)
     core.zsmooth     – zsmooth.RemoveGrain (3×3 weighted blur) for MSharpen
@@ -28,7 +28,7 @@ Algorithm overview
 ──────────────────
 MSmooth
   1. Build Sobel edge mask via edgemasks.Sobel, binarised at threshold.
-  2. Smooth with vszip.Bilateral – edge-preserving, so it naturally avoids
+  2. Smooth with vszip.BilateralRecursive – edge-preserving, so it naturally avoids
      blurring across detected edges; strength maps to bilateral sigmaS.
   3. std.MaskedMerge(smoothed, original, edge_mask) – hard-restores edge
      pixels that bilateral may still have softened.
@@ -46,7 +46,7 @@ from __future__ import annotations
 
 from typing import Mapping, Optional, Sequence, Union
 import vapoursynth as vs
-from helpers import bilateral_port_args, expr_backend, get_expr, gpu_download, pick_tool, zsmooth_namespace
+from helpers import bilateral_function, bilateral_port_args, expr_backend, get_expr, gpu_download, pick_tool, zsmooth_namespace
 
 core = vs.core
 
@@ -125,7 +125,7 @@ def _bilateral(clip: vs.VideoNode, sigmaS: float, sigmaR: float, proc: list, too
     if name is None:
         raise vs.Error("MSmooth: a bilateral plugin is required (vszip or bilateral)")
     if name not in _BILATERAL_PORTS:
-        return getattr(core, name).Bilateral(clip, sigmaS=sigmaS, sigmaR=sigmaR, planes=proc, algorithm=0)
+        return bilateral_function(name)(clip, sigmaS=sigmaS, sigmaR=sigmaR, planes=proc, algorithm=0)
     # Fallback only: the GPU ports take 8/16 bit integer (vsfeel 16 alone), callers should convert beforehand; other depths run at 16 bit here.
     bits = clip.format.bits_per_sample
     work = clip if bits == 16 or (bits == 8 and name != 'vsfeel') else _depth(clip, 16, tools)
@@ -278,7 +278,7 @@ def MSmooth(clip: vs.VideoNode,
     # ── 2. Bilateral smooth (tools['bilateral'], default vszip) ──────────────
     # Map strength (1–25) → sigmaS (2.2 … 18.3).
     # sigmaR tracks threshold so the filter respects the same edge sensitivity.
-    # vszip.Bilateral is a faster drop-in for VapourSynth-Bilateral, with an
+    # vszip.BilateralRecursive is a faster drop-in for VapourSynth-Bilateral, with an
     # identical parameter interface.
     sigmaS = 1.5 + (strength - 1) * 0.7          # ~2.2 at s=1, ~18.3 at s=25
     sigmaR = max(0.02, threshold / 100.0 * 0.4)  # colour-range sigma

@@ -6,7 +6,7 @@ import vapoursynth as vs
 
 core = vs.core
 
-from helpers import GetPlane, scale, bilateral_port_args, get_expr, gpu_download, pick_tool, pick_zsmooth, zsmooth_namespace, tool_function
+from helpers import GetPlane, scale, bilateral_function, bilateral_port_args, get_expr, gpu_download, pick_tool, pick_zsmooth, zsmooth_namespace, tool_function
 
 try:
     from color import Tweak as _color_tweak  # type: ignore
@@ -79,7 +79,7 @@ def _bilateral(clip: vs.VideoNode, sigmaS: float = 3.0, sigmaR: float = 0.02, gp
         out = gpu_download(namespace, out)
         return out if work is clip else core.resize.Point(out, format=clip.format)
     if namespace is not None:
-        return getattr(core, namespace).Bilateral(clip, sigmaS=sigmaS, sigmaR=sigmaR, **kwargs)
+        return bilateral_function(namespace)(clip, sigmaS=sigmaS, sigmaR=sigmaR, **kwargs)
     raise RuntimeError(
         "srfcomb: a bilateral filter plugin is required (vszipcl, vszipcu, bilateralgpu, vszip, or bilateral) — "
         "install one from https://github.com/dnjulek/vapoursynth-zip"

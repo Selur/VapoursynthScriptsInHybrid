@@ -679,12 +679,12 @@ def mClean(clip: vs.VideoNode, thSAD: int = 400, chroma: bool = True, sharp: flo
         grainc = defH/16 if chroma else 0
         deband_plugin = pick_tool(tools, 'f3kdb', ('vszip', 'neo_smo', 'neo_f3kdb', 'f3kdb'), f3kdb_usable) or 'f3kdb'
         if deband_plugin == 'vszip':
-            # vszip.Deband is f3kdb on a 255 scale, f3kdb itself uses a 14 bit one. The preset
+            # vszip.DebandF3K is f3kdb on a 255 scale, f3kdb itself uses a 14 bit one. The preset
             # "high" puts every plane at 64, "luma" leaves chroma at 0. See
             # https://github.com/dnjulek/vapoursynth-zip/wiki/Deband#how-to-convert-args-from-neo_f3kdb-to-vszip
             f3k = 255.0 / ((1 << 14) - 1)
             thrc = 64 * f3k if chroma else 0
-            filt = core.vszip.Deband(filt, range=16, thr=[64 * f3k, thrc, thrc], grain=[grainy * f3k, grainc * f3k])
+            filt = core.vszip.DebandF3K(filt, range=16, thr=[64 * f3k, thrc, thrc], grain=[grainy * f3k, grainc * f3k])
         else:
             deband_func = f3kdb_function(deband_plugin)
             filt = deband_func(filt, range=16, preset="high" if chroma else "luma", grainy=grainy, grainc=grainc, output_depth=outbits)

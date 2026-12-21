@@ -42,14 +42,14 @@ TOOLS: Dict[str, Dict[str, tuple]] = {
                        'bm3dcpu': ('bm3dcpu', None), 'bm3d': ('bm3d', None), 'vszip': ('vszip', 'BM3D')},
     'bilateral':      {'bilateralgpu_rtc': ('bilateralgpu_rtc', None), 'bilateralgpu': ('bilateralgpu', None),
                        'vszipcl': ('vszipcl', 'Bilateral'), 'vszipcu': ('vszipcu', 'Bilateral'),
-                       'vsfeel': ('vsfeel', 'Bilateral'), 'vszip': ('vszip', 'Bilateral'), 'bilateral': ('bilateral', None)},
+                       'vsfeel': ('vsfeel', 'Bilateral'), 'vszip': ('vszip', 'BilateralRecursive'), 'bilateral': ('bilateral', None)},
     'dctfilter':      {'neo_smo': ('neo_smo', 'DCTFilter'), 'oxidctf': ('oxidctf', None), 'zsmooth': ('zsmooth', 'DCTFilter'), 'dctf': ('dctf', None)},
     'warp':           {'awarpsharpmt': ('awarpsharpmt', None), 'warp': ('warp', None), 'awarp': ('awarp', None)},
     'edgemasks':      {'edgemasks': ('edgemasks', None), 'std': ('std', None)},
     'tcanny':         {'tcanny': ('tcanny', None), 'tcannyx': ('tcannyx', None), 'std': ('std', None)},
     'fft3d':          {'neo_fft': ('neo_fft', 'FFT3D'), 'neo_fft3d': ('neo_fft3d', None), 'fft3dfilter': ('fft3dfilter', None)},
     'deen':           {'deen': ('deen', 'Deen'), 'neo_smo': ('neo_smo', 'Deen'), 'std': ('std', None)},
-    'f3kdb':          {'neo_smo': ('neo_smo', 'F3kdb'), 'vszip': ('vszip', 'Deband'), 'neo_f3kdb': ('neo_f3kdb', None), 'f3kdb': ('f3kdb', None)},
+    'f3kdb':          {'neo_smo': ('neo_smo', 'F3kdb'), 'vszip': ('vszip', 'DebandF3K'), 'neo_f3kdb': ('neo_f3kdb', None), 'f3kdb': ('f3kdb', None)},
     'scd':            {'scd': ('scd', None), 'misc': ('misc', 'SCDetect'), 'std': ('std', None), 'mv': ('mv', 'SCDetection')},
     'hysteresis':     {'hysteresis': ('hysteresis', None), 'misc': ('misc', 'Hysteresis')},
     'grain':          {'noise': ('noise', None), 'grain': ('grain', None)},
@@ -162,6 +162,12 @@ def f3kdb_function(name: str) -> Callable[..., Any]:
     '''Deband function of a neo_f3kdb-compatible implementation (neo_smo, neo_f3kdb, f3kdb): same arguments and 14 bit scale.'''
     namespace, function = TOOLS['f3kdb'][name]
     return getattr(getattr(core, namespace), function or 'Deband')
+
+
+def bilateral_function(name: str) -> Callable[..., Any]:
+    '''Bilateral function of implementation `name` (vszip.BilateralRecursive, the others name it Bilateral).'''
+    namespace, function = TOOLS['bilateral'][name]
+    return getattr(getattr(core, namespace), function or 'Bilateral')
 
 
 # Default order for tool_function() and the functions whose name differs between implementations.

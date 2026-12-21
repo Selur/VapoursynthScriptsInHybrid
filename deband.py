@@ -159,7 +159,7 @@ def GradFun3(src: vs.VideoNode, thr: Optional[float] = None, radius: Optional[in
         r1 = max(radius * 1 / 3, 2.0)
         last = src
         if pick_tool(tools, 'bilateral', ('vszip', 'bilateral'), lambda name: name == 'bilateral' or hasattr(core, 'vszip')) == 'vszip':
-          last = core.vszip.Bilateral(last, ref=ref, sigmaS=r4 / 2, sigmaR=thr_1 / 255, planes=planes, algorithm=0)
+          last = core.vszip.BilateralRecursive(last, ref=ref, sigmaS=r4 / 2, sigmaR=thr_1 / 255, planes=planes, algorithm=0)
         else:
           last = core.bilateral.Bilateral(last, ref=ref, sigmaS=r4 / 2, sigmaR=thr_1 / 255, planes=planes, algorithm=0)
         # NOTE: I get much better results if I just call Bilateral once

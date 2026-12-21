@@ -187,7 +187,7 @@ def _f3kdb(clip, tools, device):
     if tools['f3kdb'] == 'vszip':
         # vszip takes an 8 bit scale where the neo_f3kdb family takes 14 bit
         threshold = 64 * 255 / ((1 << 14) - 1)
-        return core.vszip.Deband(clip, range=15, thr=(threshold, threshold, threshold), grain=(0, 0))
+        return core.vszip.DebandF3K(clip, range=15, thr=(threshold, threshold, threshold), grain=(0, 0))
     return helpers.f3kdb_function(tools['f3kdb'])(clip, range=15, y=64, cb=64, cr=64, grainy=0, grainc=0)
 
 
