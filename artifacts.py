@@ -249,3 +249,58 @@ def DescratchHighPass(clip: vs.VideoNode, gain: float = 6.0, hradius: int = 8, p
     if fmt.color_family == vs.GRAY:
         return out
     return core.std.ShufflePlanes([out, clip], [0, 1, 2], vs.YUV)
+
+
+def _tear_repair_frames(clip: vs.VideoNode, th: float, hradius: int, vblur: int, thsad: int, mark: bool,
+                        tools: Optional[Mapping[str, str]]) -> vs.VideoNode:
+    fmt = clip.format
+    MV = get_mv(tools)
+    expr = get_expr(tools)
+    boxblur = tool_function(tools, 'boxblur', 'BoxBlur')
+    isfloat = fmt.sample_type == vs.FLOAT
+    level = 1.0 / 255 if isfloat else float(1 << (fmt.bits_per_sample - 8))
+    peak = 1.0 if isfloat else (1 << fmt.bits_per_sample) - 1
+    chroma = fmt.color_family == vs.YUV
+    geometry = dict(blksize=16, overlap=8)
+    # vectors from a vertically blurred copy, so the search follows the scene and not the thin torn bands
+    search = MV.Super(boxblur(clip, hradius=0, vradius=vblur, vpasses=2) if vblur > 0 else clip, pel=2, sharp=2, chroma=chroma, **geometry)
+    render = MV.Super(clip, pel=2, sharp=2, levels=1, chroma=chroma, **geometry)
+    neighbours = []
+    for delta in (1, 2):
+        for isb in (True, False):
+            vectors = MV.Analyse(search, isb=isb, delta=delta, chroma=chroma, truemotion=True, **geometry)
+            neighbours.append(MV.Compensate(clip, render, vectors, thsad=thsad))
+    med = expr([clip] + neighbours, 'x y z a b sort5 drop2 swap2 drop2')
+    luma = [core.std.ShufflePlanes(v, 0, vs.GRAY) if chroma else v for v in (clip, med)]
+    run = boxblur(expr(luma, 'x y - abs'), hradius=hradius, hpasses=2, vradius=0)
+    mask = expr(run, f'x {th * level} >= {peak} 0 ?')
+    mask = core.std.Maximum(mask, coordinates=[0, 1, 0, 0, 0, 0, 1, 0])
+    mask = core.std.Maximum(mask, coordinates=[0, 0, 0, 1, 1, 0, 0, 0])
+    mask = boxblur(mask, hradius=4, vradius=1)
+    if mark:
+        if not chroma:
+            return mask
+        neutral = 0.0 if isfloat else float(1 << (fmt.bits_per_sample - 1))
+        return core.std.ShufflePlanes([mask, core.std.BlankClip(clip, color=[0, neutral, neutral])], [0, 1, 2], vs.YUV)
+    return core.std.MaskedMerge(clip, med, mask, planes=list(range(fmt.num_planes)), first_plane=True)
+
+
+# Repairs tape tears: bands a few lines tall that are shifted sideways or dropped out in a single field/frame are replaced completely by the
+# motion-compensated median of the frame and two neighbours on each side. th: mean deviation from that median along the row (hradius) in 8-bit
+# levels from which a band counts as torn; vblur: vertical blur of the motion search copy; tff None processes frames, True/False separated fields
+# with same-parity neighbours; mark returns the repair mask in the luma (chroma neutral) instead of the result.
+def TearRepair(clip: vs.VideoNode, th: float = 12.0, hradius: int = 24, vblur: int = 2, thsad: int = 10000, tff: Optional[bool] = None,
+               mark: bool = False, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
+    fmt = clip.format
+    if fmt.color_family not in (vs.YUV, vs.GRAY):
+        raise vs.Error('TearRepair: YUV or GRAY input required')
+    if th <= 0 or hradius < 1 or vblur < 0:
+        raise vs.Error('TearRepair: th > 0, hradius >= 1 and vblur >= 0 required')
+    if expr_backend(tools) not in ('akarin', 'cranexpr'):
+        raise vs.Error('TearRepair: needs akarin or cranexpr as tools["expr"] (sort)')
+    if tff is None:
+        return _tear_repair_frames(clip, th, hradius, vblur, thsad, mark, tools)
+    fields = core.std.SeparateFields(clip, tff=tff)
+    fixed = core.std.Interleave([_tear_repair_frames(fields[parity::2], th, hradius, vblur, thsad, mark, tools) for parity in (0, 1)])
+    fixed = core.std.DoubleWeave(fixed, tff=tff)[::2]
+    return core.std.SetFrameProps(fixed, _FieldBased=vs.FIELD_TOP if tff else vs.FIELD_BOTTOM)
