@@ -25,6 +25,11 @@ How the filters in this repository work, step by step. The charts are drawn by h
 | [InterFrameCustom](InterFrameCustom.md) | `interframe.InterFrameCustom`, `interframe.InterFrame` |
 | [resample_hq](resample_hq.md) | `resamplehq.resample_hq` |
 | [RGBColor](RGBColor.md) | `RGBColor.RGBColor` |
+| [classic](classic.md) (temporalfix) | `vs_temporalfix_classic.classic` |
+| [deblendS](deblendS.md) | `deblendS.deblendS` |
+| [FineSharp](FineSharp.md) | `sharpen.FineSharp` |
+| [SmoothLevels](SmoothLevels.md) | `color.SmoothLevels` |
+| [Stab](Stab.md) | `stabilize.Stab` |
 | [QTGMC](QTGMC.md) | `qtgmc.QTGMC` and its helper functions |
 
 ## Reading the charts

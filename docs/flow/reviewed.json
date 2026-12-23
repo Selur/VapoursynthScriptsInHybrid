@@ -1,6 +1,7 @@
 {
   "BM3D": "dd703b1c1e7b0dc8",
   "FineDehalo": "eecc5caa6144922b",
+  "FineSharp": "a666c175fa7bd4f5",
   "FrameRateConverter": "0883621ce6a31a42",
   "GradFun3": "beb193194453c268",
   "HQDeringmod": "ba28516c888bf1ef",
@@ -15,9 +16,13 @@
   "RemoveDirt": "c86e8ff333f3ad31",
   "SMDegrain": "20ce32edbd5e76f1",
   "SRFComb2": "593305cbd924f3ec",
+  "SmoothLevels": "61fcc4e7e0d8c692",
   "SpotLess": "0a9910f937848422",
+  "Stab": "b3dd6a282e651673",
   "TemporalDegrain": "98bd7e084d796db5",
   "TemporalDegrain2": "e2cc7fafd287dbd8",
+  "classic": "03ee29a48d961b5d",
+  "deblendS": "768b87441245e63e",
   "mClean": "3201b2114eb5ab4b",
   "resample_hq": "b163a1dd5dee0cfa",
   "sRestoreMUVs": "f51c0c9854c0b1f6"

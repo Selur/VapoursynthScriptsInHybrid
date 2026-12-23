@@ -16,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 STATE = HERE / 'reviewed.json'
 FAMILY_CALLS = {'tool_function', 'pick_tool', 'pick_zsmooth', 'zsmooth_namespace'}
-FIXED_FAMILIES = {'get_mv': 'mv', 'get_expr': 'expr', 'get_rg': 'rg'}
+FIXED_FAMILIES = {'get_mv': 'mv', 'mvu_namespace': 'mv', 'get_expr': 'expr', 'get_rg': 'rg'}
 NODE = re.compile(r'(\b\w+)\s*(?:\(\["(.*?)"\]\)|\["(.*?)"\]|\{"(.*?)"\})')
 
 
