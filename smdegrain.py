@@ -176,7 +176,8 @@ def SMDegrain(input: vs.VideoNode, tr: int = 2, thSAD: int = 300, thSADC: Option
     EXPR = get_expr(tools)
     if not GlobalR:
         if preclip:
-            pref = prefilter
+            # A prefilter clip may come as full frames or as fields already.
+            pref = prefilter.std.SeparateFields(tff=tff) if interlaced and prefilter.height == input.height else prefilter
         elif prefilter <= -1:
             pref = inputP
         elif prefilter == 3:
