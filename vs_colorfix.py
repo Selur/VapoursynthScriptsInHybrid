@@ -156,8 +156,8 @@ def average(clip, ref, radius=10, planes=None, fast=False, tools=None):
     else:
         if ref.width != clip.width or ref.height != clip.height:
             ref = core.resize.Bilinear(ref, width=clip.width, height=clip.height)
-        chroma_hradius = radius // (1 << clip.format.subsampling_w) if clip.format.subsampling_w else radius
-        chroma_vradius = radius // (1 << clip.format.subsampling_h) if clip.format.subsampling_h else radius
+        chroma_hradius = max(radius // (1 << clip.format.subsampling_w), min(radius, 1)) if clip.format.subsampling_w else radius
+        chroma_vradius = max(radius // (1 << clip.format.subsampling_h), min(radius, 1)) if clip.format.subsampling_h else radius
         blurred_clip = clip
         blurred_ref = ref
         if 0 in planes:

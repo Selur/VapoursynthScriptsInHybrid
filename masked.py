@@ -428,7 +428,8 @@ def color_range_mask(clip: vs.VideoNode, colors: Union[str, Sequence[int], Seque
         mask = core.std.Maximum(mask)
     if blur > 0:
         mask = core.std.BoxBlur(mask, hradius=blur, vradius=blur)
-    return core.std.SetFrameProps(mask, _ColorRange=0)
+    prop_name = '_Range' if core.core_version.release_major >= 74 else '_ColorRange'
+    return core.std.SetFrameProps(mask, **{prop_name: int(vs.RANGE_FULL)})
 
 
 def MotionMask(clip: vs.VideoNode, planes: Optional[Union[int, Sequence[int]]] = None, th1: Optional[Union[int, Sequence[int]]] = None, th2: Optional[Union[int, Sequence[int]]] = None, tht: int = 10, sc_value: int = 0, scd_thscd1: float = 400.0, scd_thscd2: float = 130.0, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:

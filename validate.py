@@ -21,8 +21,8 @@ def primariesIsInvalid(clip: vs.VideoNode) -> bool:
 
 def rangeIsInvalid(clip: vs.VideoNode) -> bool:
   frame = clip.get_frame(0)
-  value = frame.props.get('_ColorRange', None)
-  return value is None or value not in vs.ColorRange.__members__.values()
+  prop_name = '_Range' if core.core_version.release_major >= 74 else '_ColorRange'
+  return frame.props.get(prop_name, None) not in (vs.RANGE_LIMITED, vs.RANGE_FULL)
 
 def fieldBaseIsInvalid(clip: vs.VideoNode) -> bool:
   frame = clip.get_frame(0)

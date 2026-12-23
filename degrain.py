@@ -68,15 +68,18 @@ def STPresso(
     tlimit = scale_value(tlimit, 8, bits)
     back = scale_value(back, 8, bits)
 
-    LIM = cround(limit * 100 / bias - 1) if limit > 0 else cround(scale_value(100 / bias, 8, bits))
-    TLIM = cround(tlimit * 100 / tbias - 1) if tlimit > 0 else cround(scale_value(100 / tbias, 8, bits))
+    # float samples: the steps are fractions, rounding to whole numbers would break them
+    step = scale_value(1, 8, bits) if isFLOAT else 1
+    whole = (lambda value: value) if isFLOAT else cround
+    LIM = whole(limit * 100 / bias - step) if limit > 0 else whole(scale_value(100 / bias, 8, bits))
+    TLIM = whole(tlimit * 100 / tbias - step) if tlimit > 0 else whole(scale_value(100 / tbias, 8, bits))
 
     if limit < 0:
-        expr = f'x y - abs {LIM} < x x 1 x y - dup abs / * - ?'
+        expr = f'x y - abs {LIM} < x x {step} x y - dup abs / * - ?'
     else:
         expr = f'x y - abs {scale_value(1, 8, bits)} < x x {LIM} + y < x {limit} + x {LIM} - y > x {limit} - x {100 - bias} * y {bias} * + 100 / ? ? ?'
     if tlimit < 0:
-        texpr = f'x y - abs {TLIM} < x x 1 x y - dup abs / * - ?'
+        texpr = f'x y - abs {TLIM} < x x {step} x y - dup abs / * - ?'
     else:
         texpr = f'x y - abs {scale_value(1, 8, bits)} < x x {TLIM} + y < x {tlimit} + x {TLIM} - y > x {tlimit} - x {100 - tbias} * y {tbias} * + 100 / ? ? ?'
 
@@ -783,6 +786,9 @@ def mcdegrainsharp(clip: vs.VideoNode, frames: int = 2, bblur: float = 0.3, csha
     blksize = 16 if clip.width > 960 else 8
     bblur = ((bblur * 2.83) / 1.58)
     csharp = ((csharp * 2.83) / 1.0)
+
+    if clip.format.color_family == vs.GRAY:
+        plane = 0
 
     if plane == 3:
         planes = [1, 2]
