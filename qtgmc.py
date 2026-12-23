@@ -1163,6 +1163,11 @@ def QTGMC(
         sbMotionMask = MV.Mask(srchClip, bVec1, kind=0, ml=SBlurLimit)
         sblurred = core.std.MaskedMerge(addNoise2, sblur, sbMotionMask)
 
+    # Show the noise instead of the picture; frame rate and crop below apply to both
+    if ShowNoise > 0:
+        expr = f'x {neutral} - {ShowNoise} * {neutral} +'
+        sblurred = EXPR(finalNoise, expr=expr if ChromaNoise or is_gray else [expr, repr(neutral)])
+
     # Reduce frame rate
     if FPSDivisor > 1:
         decimated = sblurred.std.SelectEvery(cycle=FPSDivisor, offsets=0)
@@ -1175,13 +1180,8 @@ def QTGMC(
     else:
         cropped = decimated
 
-    # Show output of choice + settings
-    if ShowNoise <= 0:
-        output = cropped
-    else:
-        expr = f'x {neutral} - {ShowNoise} * {neutral} +'
-        output = EXPR(finalNoise, expr=expr if ChromaNoise or is_gray else [expr, repr(neutral)])
-    output = output.std.SetFieldBased(value=0)
+    # Show settings
+    output = cropped.std.SetFieldBased(value=0)
     if not ShowSettings:
         return output
     else:
