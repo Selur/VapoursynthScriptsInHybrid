@@ -30,6 +30,16 @@ How the filters in this repository work, step by step. The charts are drawn by h
 | [FineSharp](FineSharp.md) | `sharpen.FineSharp` |
 | [SmoothLevels](SmoothLevels.md) | `color.SmoothLevels` |
 | [Stab](Stab.md) | `stabilize.Stab` |
+| [model](model.md) (temporalfix) | `vs_temporalfix_mlrt.model` |
+| [undistort](undistort.md) | `vs_undistort_mlrt.undistort` |
+| [santiag](santiag.md) | `antiAliasing.santiag` |
+| [STPresso](STPresso.md) | `degrain.STPresso` |
+| [mcdegrainsharp](mcdegrainsharp.md) | `degrain.mcdegrainsharp` |
+| [BlindDeHalo3](BlindDeHalo3.md) | `dehalo.BlindDeHalo3` |
+| [Deblock_QED](Deblock_QED.md) | `deblock.Deblock_QED` |
+| [average](average.md) (colorfix) | `vs_colorfix.average` |
+| [color_range_mask](color_range_mask.md) | `masked.color_range_mask` |
+| [DFTTest](DFTTest.md) | `helpers.DFTTest`, `dfttest2.DFTTest` |
 | [QTGMC](QTGMC.md) | `qtgmc.QTGMC` and its helper functions |
 
 ## Reading the charts

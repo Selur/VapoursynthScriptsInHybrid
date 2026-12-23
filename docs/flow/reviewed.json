@@ -1,5 +1,8 @@
 {
   "BM3D": "dd703b1c1e7b0dc8",
+  "BlindDeHalo3": "6a45c9597143c235",
+  "DFTTest": "90c40082955a3491",
+  "Deblock_QED": "8b149f9d864ea07f",
   "FineDehalo": "eecc5caa6144922b",
   "FineSharp": "a666c175fa7bd4f5",
   "FrameRateConverter": "0883621ce6a31a42",
@@ -16,14 +19,21 @@
   "RemoveDirt": "c86e8ff333f3ad31",
   "SMDegrain": "20ce32edbd5e76f1",
   "SRFComb2": "593305cbd924f3ec",
+  "STPresso": "af77dd3d6c38c443",
   "SmoothLevels": "61fcc4e7e0d8c692",
   "SpotLess": "0a9910f937848422",
   "Stab": "b3dd6a282e651673",
   "TemporalDegrain": "98bd7e084d796db5",
   "TemporalDegrain2": "e2cc7fafd287dbd8",
+  "average": "b7ddb025f3a2a9ae",
   "classic": "03ee29a48d961b5d",
+  "color_range_mask": "1151dc56074ce967",
   "deblendS": "768b87441245e63e",
   "mClean": "3201b2114eb5ab4b",
+  "mcdegrainsharp": "629c496b15b00786",
+  "model": "f86e4f156516340f",
   "resample_hq": "b163a1dd5dee0cfa",
-  "sRestoreMUVs": "f51c0c9854c0b1f6"
+  "sRestoreMUVs": "f51c0c9854c0b1f6",
+  "santiag": "ed52174a1a8f5ac8",
+  "undistort": "365b145b29e51439"
 }
