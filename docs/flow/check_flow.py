@@ -104,7 +104,7 @@ def check_chart(chart, known, families):
                 if family not in families:
                     yield f'tool family "{family}" is not used: {text}'
         for word in re.findall(r'\w+', text):
-            if re.search(r'\w[A-Z]|_|[a-zA-Z]\d', word) and word not in known:
+            if re.search(r'\w[A-Z]|_|[a-zA-Z]\d', word) and word not in known | families:
                 yield f'"{word}" does not exist in the code: {text}'
 
 

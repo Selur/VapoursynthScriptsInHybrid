@@ -6,6 +6,10 @@ How the filters in this repository work, step by step. The charts are drawn by h
 |---|---|
 | [RemoveDirt](RemoveDirt.md) | `removeDirt.RemoveDirt`, `removeDirt.RemoveDirtMC` |
 | [TemporalDegrain](TemporalDegrain.md) | `degrain.TemporalDegrain` |
+| [TemporalDegrain2](TemporalDegrain2.md) | `degrain.TemporalDegrain2` |
+| [SMDegrain](SMDegrain.md) | `smdegrain.SMDegrain` |
+| [MCTemporalDenoise](MCTemporalDenoise.md) | `denoise.MCTemporalDenoise` |
+| [LSFmod](LSFmod.md) | `sharpen.LSFmod` |
 | [QTGMC](QTGMC.md) | `qtgmc.QTGMC` and its helper functions |
 
 ## Reading the charts
