@@ -20,6 +20,11 @@ How the filters in this repository work, step by step. The charts are drawn by h
 | [BM3D](BM3D.md) | `denoise.BM3D` |
 | [HQDeringmod](HQDeringmod.md) | `dering.HQDeringmod` |
 | [Overlay](Overlay.md) | `misc.Overlay` |
+| [FineDehalo](FineDehalo.md) | `dehalo.FineDehalo`, `dehalo.FineDehalo_contrasharp` |
+| [SRFComb2](SRFComb2.md) | `derainbow.SRFComb2` |
+| [InterFrameCustom](InterFrameCustom.md) | `interframe.InterFrameCustom`, `interframe.InterFrame` |
+| [resample_hq](resample_hq.md) | `resamplehq.resample_hq` |
+| [RGBColor](RGBColor.md) | `RGBColor.RGBColor` |
 | [QTGMC](QTGMC.md) | `qtgmc.QTGMC` and its helper functions |
 
 ## Reading the charts
