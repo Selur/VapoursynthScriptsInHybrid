@@ -87,6 +87,11 @@ def Overlay(
         mask = overlay.std.BlankClip(format=overlay.format.replace(color_family=vs.GRAY, subsampling_w=0, subsampling_h=0), color=peak)
     elif mask.format.id != overlay.format.id and mask.format.color_family != vs.GRAY:
         mask = mask.resize.Point(format=overlay.format, range_s='full')
+    elif (mask.format.sample_type, mask.format.bits_per_sample) != (overlay.format.sample_type, overlay.format.bits_per_sample):
+        # A mask is full range whatever it is tagged with, the tag would win over range_in.
+        mask = mask.std.RemoveFrameProps(props=['_Range', '_ColorRange']).resize.Point(
+            format=mask.format.replace(sample_type=overlay.format.sample_type, bits_per_sample=overlay.format.bits_per_sample),
+            range_in_s='full', range_s='full')
 
     opacity = min(max(opacity, 0.0), 1.0)
     mode = mode.lower()

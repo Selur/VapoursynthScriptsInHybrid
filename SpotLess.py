@@ -618,6 +618,7 @@ tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
             scenes = scenes + core.std.Reverse(core.std.Trim(scenes, scenes.num_frames - radT, scenes.num_frames - 1))
         dist = _scene_distances(scenes, radT, first, last)
 
+    source = clip
     if mStart or mEnd:
         head = core.std.Reverse(core.std.Trim(clip, 1, radT)) if mStart else None
         tail = core.std.Reverse(
@@ -674,7 +675,8 @@ tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
             bc = [_scene_limited(bc[d], denoised, d + 1, dist) for d in range(radT)]
             fc = [_scene_limited(fc[d], denoised, -(d + 1), dist) for d in range(radT)]
 
-        ic = core.std.Interleave(bc + [denoised] + fc)
+        # in temporal order, TTempSmooth weights by the distance to the middle frame
+        ic = core.std.Interleave(bc[::-1] + [denoised] + fc)
 
         # tools['tmedian'] / tools['ttempsmooth'] pick the implementation, smoother only the order without them
         if   smoother == 'tmedian':  out = tool_function(tools, 'tmedian', 'TemporalMedian', ('tmedian', 'zsmooth'))(ic, radius=radT)
@@ -688,8 +690,8 @@ tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
     if mEnd:   denoised = core.std.Trim(denoised, 0,    denoised.num_frames - 1 - radT)
 
     if debugmask:
-        diff = _expr_fn(tools=tools)([clip, denoised], ['x y - abs'])
-        return core.std.StackVertical([clip, denoised, diff])
+        diff = _expr_fn(tools=tools)([source, denoised], ['x y - abs'])
+        return core.std.StackVertical([source, denoised, diff])
 
     return core.std.AssumeFPS(denoised, fpsnum=fpsnum, fpsden=fpsden)
 
