@@ -284,6 +284,8 @@ def GradFun3(src: vs.VideoNode, thr: Optional[float] = None, radius: Optional[in
             raise ValueError(funcname + ': "radiusc" must be in 1-128 for smode=1 or smode=4 !')
     if thr_det <= 0.0:
         raise ValueError(funcname + ': "thr_det" must be positive!')
+    if debug and mask <= 0:
+        raise ValueError(funcname + ': "debug" shows the mask and needs "mask" above 0!')
 
     ow = src.width
     oh = src.height

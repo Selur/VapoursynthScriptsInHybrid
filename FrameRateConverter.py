@@ -377,7 +377,7 @@ def FrameRateConverter(C: vs.VideoNode, newNum: Optional[int] = None, newDen: Op
         EMskipLuma = EMskip.std.PlaneStats(plane=0)
         RawLuma = ShowRaw.std.PlaneStats(plane=0)
         EMLuma = EM.std.PlaneStats(plane=0)
-        EMdiffLuma = EM.std.PlaneStats(plane=0)
+        EMdiffLuma = (EMdiff if calcDiff else EM).std.PlaneStats(plane=0)
         EMstpLuma = EMstp.std.PlaneStats(plane=0)
         R = R.std.FrameEval(functools.partial(setDebugOutput, R=R), prop_src=[EMskipLuma, RawLuma, EMLuma, EMdiffLuma, EMstpLuma])
     return R

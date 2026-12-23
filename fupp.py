@@ -527,7 +527,7 @@ def HybridFuPP(input: vs.VideoNode, width: Optional[int] = None, height: Optiona
         if p['Skin'] or d_process2 else None
     if d_process2:
         final = core.std.MaskedMerge(final, enhanced, dark_scene, first_plane=True)
-    if p['Dering']:
+    if p['Dering'] and dr is not None:
         final = core.std.MaskedMerge(final, dr(clip), ringing, first_plane=True)
     if p['Skin']:
         final = core.std.MaskedMerge(final, enhanced, skin, first_plane=True)
