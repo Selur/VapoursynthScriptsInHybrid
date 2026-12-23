@@ -9,7 +9,8 @@ def _black(inputClip: vs.VideoNode, limited: bool | None = None) -> vs.VideoNode
 		return core.std.BlankClip(clip=inputClip, length=1)
 	if limited is None:
 		props = inputClip.get_frame(0).props
-		limited = props.get('_Range', props.get('_ColorRange', 1)) == 1
+		prop_name = '_Range' if core.core_version.release_major >= 74 else '_ColorRange'
+		limited = props.get(prop_name, vs.RANGE_LIMITED) == vs.RANGE_LIMITED
 	shift = fmt.bits_per_sample - 8
 	color = [16 << shift if limited else 0]
 	if fmt.color_family == vs.YUV:

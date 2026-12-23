@@ -144,7 +144,7 @@ def CPreview(Source: vs.VideoNode, CL: int, CR: int, CT: int, CB: int, Frame: bo
     FirstPlane = not IsRGBSource
 
     MaskClip = MaskClip \
-      if (PropRange == 0) or ((PropRange == -1) and (IsRGBSource or IsFullFloat or IsHalfFloat)) else \
+      if (PropRange == vs.RANGE_FULL) or ((PropRange == -1) and (IsRGBSource or IsFullFloat or IsHalfFloat)) else \
       MaskClip.std.Levels(min_in=16*Scale, max_in=235*Scale, min_out=0, max_out=255*Scale, planes=Planes)
 
     CPreviewVideo = core.std.MaskedMerge(Source444, OlayClip, mask=MaskClip, first_plane=FirstPlane) \
@@ -374,7 +374,7 @@ def RGBColor(clip: vs.VideoNode, color: Optional[str] = None, matrix: Optional[U
               'mediumorchid'         : 'BA55D3',
               'mediumpurple'         : '9370DB',
               'mediumseagreen'       : '3CB371',
-              'mediumslatenlue'      : '7B68EE',
+              'mediumslateblue'      : '7B68EE',
               'mediumspringgreen'    : '00FA9A',
               'mediumturquoise'      : '48D1CC',
               'mediumvioletred'      : 'C71585',
@@ -482,7 +482,7 @@ def RGBColor(clip: vs.VideoNode, color: Optional[str] = None, matrix: Optional[U
             raise vs.Error(f'{CPE}The value for "_Matrix" ({PropMatrix}) ' + \
               'in frame properties doesn\'t match the specified matrix')
 
-        MatrixNum = matrix if (matrix is not None) else \
+        MatrixNum = MatrixNum if (matrix is not None) else \
           PropMatrix if (PropMatrix is not None) else \
           5 if (clip.width <= 1056) and (clip.height < 600) else \
           9 if (clip.width > 1920) and (clip.height > 1080) else 1
@@ -497,7 +497,7 @@ def RGBColor(clip: vs.VideoNode, color: Optional[str] = None, matrix: Optional[U
       'limited' if (range == 'limited') or (range == 'l') else \
       'full' if (range == 'full') or (range == 'f') else None
 
-    PropRangeStr = "limited" if (PropRange == 1) else "full" if (PropRange == 0) else None
+    PropRangeStr = "limited" if (PropRange == vs.RANGE_LIMITED) else "full" if (PropRange == vs.RANGE_FULL) else None
 
     if (range is not None) and (PropRangeStr is not None) and (range != PropRangeStr):
         raise vs.Error(f'{CPE}The value for "{prop_name}" ({PropRange}) ' + \

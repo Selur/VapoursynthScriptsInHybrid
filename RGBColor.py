@@ -137,7 +137,7 @@ def RGBColor(clip: vs.VideoNode, color: Optional[str] = None, matrix: Optional[U
               'mediumorchid'         : 'BA55D3',
               'mediumpurple'         : '9370DB',
               'mediumseagreen'       : '3CB371',
-              'mediumslatenlue'      : '7B68EE',
+              'mediumslateblue'      : '7B68EE',
               'mediumspringgreen'    : '00FA9A',
               'mediumturquoise'      : '48D1CC',
               'mediumvioletred'      : 'C71585',
@@ -245,7 +245,7 @@ def RGBColor(clip: vs.VideoNode, color: Optional[str] = None, matrix: Optional[U
             raise vs.Error(f'{RCE}The value for "_Matrix" ({PropMatrix}) ' + \
               'in frame properties doesn\'t match the specified matrix')
 
-        MatrixNum = matrix if (matrix is not None) else \
+        MatrixNum = MatrixNum if (matrix is not None) else \
           PropMatrix if (PropMatrix is not None) else \
           5 if (clip.width <= 1056) and (clip.height < 600) else \
           9 if (clip.width > 1920) and (clip.height > 1080) else 1
@@ -260,7 +260,7 @@ def RGBColor(clip: vs.VideoNode, color: Optional[str] = None, matrix: Optional[U
       'limited' if (range == 'limited') or (range == 'l') else \
       'full' if (range == 'full') or (range == 'f') else None
 
-    PropRangeStr = "limited" if (PropRange == 1) else "full" if (PropRange == 0) else None
+    PropRangeStr = "limited" if (PropRange == vs.RANGE_LIMITED) else "full" if (PropRange == vs.RANGE_FULL) else None
 
     if (range is not None) and (PropRangeStr is not None) and (range != PropRangeStr):
         raise vs.Error(f'{RCE}The value for "{prop_name}" ({PropRange}) ' + \

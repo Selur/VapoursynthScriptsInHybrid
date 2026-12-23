@@ -399,7 +399,7 @@ def Mask8(C: vs.VideoNode, C8: vs.VideoNode, vectors: vs.VideoNode, kind: int, m
 def ToGray(C: vs.VideoNode) -> vs.VideoNode:
     prop_name = '_Range' if core.core_version.release_major >= 74 else '_ColorRange'
     return core.std.ShufflePlanes(clips=C, planes=0, colorfamily=vs.GRAY) \
-        .std.SetFrameProp(prop_name, intval=0)
+        .std.SetFrameProp(prop_name, intval=int(vs.RANGE_FULL))
 
 
 #######################################################################

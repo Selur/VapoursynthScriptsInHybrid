@@ -49,6 +49,8 @@ def resample_hq(clip: vs.VideoNode, width: Optional[int] = None, height: Optiona
 
     # Cheks
 
+    kernel = kernel.lower().strip()
+
     if kernel == 'point' and descale is True:
         raise ValueError('Descale does not support point resizer.')
 
@@ -68,8 +70,6 @@ def resample_hq(clip: vs.VideoNode, width: Optional[int] = None, height: Optiona
 
     if descale is True:
         precision = 1
-
-    kernel = kernel.lower().strip()
 
     if kernel == 'point':
         scaler = core.resize.Point
@@ -98,6 +98,8 @@ def resample_hq(clip: vs.VideoNode, width: Optional[int] = None, height: Optiona
             scaler = core.resize.Spline36
         else:
             scaler = core.descale.Despline36
+    else:
+        raise ValueError(f'"kernel" {kernel} is not supported.')
 
     scaler_opts: Dict[str, Any] = dict(width=width, height=height)
 
