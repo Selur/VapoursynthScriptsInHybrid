@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 import math
 import warnings
 import vapoursynth as vs
@@ -124,6 +124,12 @@ def _mt_logic(a: vs.VideoNode, b: vs.VideoNode, mode: str = "min", tools: Option
     return _expr([a, b], op, tools=tools)
 
 
+def _mt_edge(clip: vs.VideoNode, matrix: Sequence[int], divisor: int, low: int, high: int, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
+    """mt_edge with a custom kernel: 0 up to low, full above high, the absolute value in between (8-bit thresholds)."""
+    edge = core.std.Convolution(clip, list(matrix), divisor=divisor, saturate=False)
+    return _expr([edge], f"x {low} <= 0 x {high} > {(1 << clip.format.bits_per_sample) - 1} x ? ?", tools=tools)
+
+
 def _mt_binarize(clip: vs.VideoNode, threshold: int, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
     peak = (1 << clip.format.bits_per_sample) - 1
     return _expr([clip], f"x {threshold} > {peak} 0 ?", tools=tools)
@@ -153,8 +159,8 @@ def _scale_chroma_mask(
     target_height: int,
     is_420_or_422: bool,
 ) -> vs.VideoNode:
-    """Resize a chroma mask with the correct sub-sampling offset."""
-    src_left = -0.25 if is_420_or_422 else 0.0
+    """Resize a mask between luma and chroma size with the sub-sampling offset of left-sited chroma."""
+    src_left = 0.0 if not is_420_or_422 else 0.25 if target_width > mask.width else -0.25
     return core.resize.Bilinear(mask, target_width, target_height, src_left=src_left)
 
 
@@ -590,18 +596,11 @@ def SRFComb2(
     # ------------------------------------------------------------------
     # Luma edge / comb mask
     # ------------------------------------------------------------------
-    e_h = core.std.Convolution(oY, [0, 0, 0, -16, 0, 16, 0, 0, 0], saturate=False)
-    e_v = core.std.Convolution(oY, [0,  0,  0,  0, 2, -2, 0, 0, 0], saturate=False)
+    e_h = _mt_edge(oY, [0, 0, 0, -16, 0, 16, 0, 0, 0], 1, 0, 0, tools=tools)
+    e_v = _mt_edge(oY, [0, 0, 0, 0, 2, -2, 0, 0, 0], 2, 3, 5, tools=tools)
 
     luma_edge = _mt_logic(e_h, e_v, "min", tools=tools)
-    luma_mask = _mt_logic(luma_edge, core.std.Invert(oY), "min", tools=tools)
-
-    # like the AviSynth original: PAL expands in all directions, NTSC only horizontally
-    if pal:
-        luma_mask = _mt_expand(luma_mask, 2)
-    else:
-        luma_mask = _mt_expand_horizontal(luma_mask, 2)
-    luma_mask = _mt_inflate(luma_mask)
+    luma_edge = _mt_logic(luma_edge, core.std.Invert(oY), "min", tools=tools)
 
     # ------------------------------------------------------------------
     # UV difference mask (ouvm) — chroma activity map
@@ -637,7 +636,10 @@ def SRFComb2(
 
     # Resize ouvm to luma dimensions for mask combination
     ouvm      = _scale_chroma_mask(ouvm_sub, oY.width, oY.height, is_sub)
-    luma_mask = _mt_logic(luma_mask, _mt_binarize(ouvm, 30, tools=tools), "min", tools=tools)
+    # PAL expands in all directions, NTSC only horizontally
+    ouvm      = _mt_expand(ouvm) if pal else _mt_expand_horizontal(ouvm)
+    luma_mask = _mt_logic(ouvm, _mt_binarize(luma_edge, 30, tools=tools), "min", tools=tools)
+    luma_mask = _mt_inflate(_mt_expand_horizontal(luma_mask, 2))
 
     # ------------------------------------------------------------------
     # Luma denoise (FFT3D)
@@ -707,10 +709,9 @@ def SRFComb2(
     # ------------------------------------------------------------------
     # Chroma comb mask
     # ------------------------------------------------------------------
-    chm_h = core.std.Convolution(oY, [0, 0, 0, -1, 0, 1, 0, 0, 0], saturate=False)
-    chm_v = core.std.Convolution(oY, [0,  0,  0,  0, 2, -2, 0, 0, 0], saturate=False)
+    chm_h = _mt_expand_horizontal(_mt_edge(oY, [0, 0, 0, -1, 0, 1, 0, 0, 0], 1, 10, 10, tools=tools))
 
-    chm = _mt_logic(chm_h, chm_v, "min", tools=tools)
+    chm = _mt_logic(chm_h, e_v, "min", tools=tools)
     chm = _mt_logic(chm, _mt_binarize(core.std.Invert(oY), 50, tools=tools), "min", tools=tools)
     chm = _mt_expand_horizontal(chm)
     chm = _mt_inflate(chm)

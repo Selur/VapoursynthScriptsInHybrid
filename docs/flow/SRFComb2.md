@@ -33,7 +33,7 @@ Interlaced clips are searched and averaged separately for even and odd fields. W
 
 ```mermaid
 flowchart TD
-  F(["frames or fields"]) --> LM["Luma mask: fine horizontal and vertical detail in dark areas with colour (expr)"]
+  F(["frames or fields"]) --> LM["Luma mask: areas with colour and fine horizontal and vertical detail, except very bright ones (expr)"]
   F --> L1["Luma: FFT3D (fft3d)"]
   L1 --> PR{"progressive?"}
   PR -- yes --> P1["Add a quarter of the fine detail again (boxblur, expr)"]
@@ -43,7 +43,7 @@ flowchart TD
   RE --> M1["Use this luma inside the luma mask"]
   LM --> M1
   F --> M1
-  F --> CM["Chroma mask: fine detail in areas that are not bright (expr)"]
+  F --> CM["Chroma mask: stronger fine detail in areas that are not bright (expr)"]
   M1 --> C1["Chroma: FFT3D inside the chroma mask (fft3d)"]
   CM --> C1
   C1 --> C2["Bilateral on both chroma planes (bilateral)"]
@@ -52,3 +52,5 @@ flowchart TD
   LM --> O2(["comb mask: luma and chroma mask"])
   CM --> O2
 ```
+
+With `pal` the luma mask grows in all directions around coloured areas, otherwise only horizontally.
