@@ -608,6 +608,7 @@ def FineSharp(clip: vs.VideoNode, mode: int = 1, sstr: float = 2.5, cstr: Option
     if abs(mode) == 3:
         c2 = getattr(c2, has_zsmooth).Median() if has_zsmooth else c2.std.Median()
     
+    shrp = tmp
     if sstr >= 0.01:
         expr = 'x y = x dup {} dup dup dup abs {} / {} pow swap3 abs {} + / swap dup * dup {} + / * * {} * + ?'
         shrp = EXPR([tmp, c2], [expr.format(xy, lstr, 1/pstr, hdmp, ldmp, sstr*i)])
