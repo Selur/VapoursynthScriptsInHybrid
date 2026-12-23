@@ -127,7 +127,8 @@ def _mt_logic(a: vs.VideoNode, b: vs.VideoNode, mode: str = "min", tools: Option
 def _mt_edge(clip: vs.VideoNode, matrix: Sequence[int], divisor: int, low: int, high: int, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
     """mt_edge with a custom kernel: 0 up to low, full above high, the absolute value in between (8-bit thresholds)."""
     edge = core.std.Convolution(clip, list(matrix), divisor=divisor, saturate=False)
-    return _expr([edge], f"x {low} <= 0 x {high} > {(1 << clip.format.bits_per_sample) - 1} x ? ?", tools=tools)
+    unit = 1 << (clip.format.bits_per_sample - 8)
+    return _expr([edge], f"x {low * unit} <= 0 x {high * unit} > {(1 << clip.format.bits_per_sample) - 1} x ? ?", tools=tools)
 
 
 def _mt_binarize(clip: vs.VideoNode, threshold: int, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
@@ -323,9 +324,7 @@ def SRFComb(
     if not (fullchr or chr420 or chr422):
         raise ValueError("SRFComb: unsupported chroma subsampling (only 4:4:4, 4:2:2, 4:2:0)")
 
-    peak  = (1 << fmt.bits_per_sample) - 1
     half  = 1 << (fmt.bits_per_sample - 1)
-    scale = peak / 255
 
     thSAD  = DotCrawlThSAD
     thSADC = RainbowThSAD
@@ -367,20 +366,18 @@ def SRFComb(
     )
 
     # --- preymask: horizontal edge mask on separated luma ---
+    from dehalo import Blur, Sharpen
     ogy_sf    = core.std.SeparateFields(ogy, tff=tff)
-    ogy_vblur = _box_blur(ogy_sf, vradius=1, vpasses=3, hradius=0, hpasses=0, tools=tools)
-    ogy_vshrp = core.std.Convolution(ogy_vblur, [0, -1, 0, -1, 5, -1, 0, -1, 0])
-    preymask  = core.std.Convolution(ogy_vshrp, [0, 0, 0, -1, 0, 1, 0, 0, 0])
-    preymask  = _expr(preymask, f"x {4*scale} < 0 x {8*scale} > {peak} x ? ?", tools=tools)
+    ogy_vshrp = Sharpen(Blur(ogy_sf, 0, 1.58), 0.1, 1)
+    preymask  = _mt_edge(ogy_vshrp, [0, 0, 0, -1, 0, 1, 0, 0, 0], 1, 4, 8, tools=tools)
 
     # --- precmask: horizontal edge mask on pre_y ---
-    pre_y_edge = core.std.Convolution(pre_y, [0, 0, 0, -1, 0, 1, 0, 0, 0])
-    precmask   = _expr(pre_y_edge, f"x {round(scale)} < 0 x {round(3*scale)} > {peak} x ? ?", tools=tools)
+    precmask   = _mt_edge(pre_y, [0, 0, 0, -1, 0, 1, 0, 0, 0], 1, 1, 3, tools=tools)
 
     # --- cuvmask: chroma activity mask ---
     if _color_tweak is not None:
-        sat0  = _color_tweak(ogs, sat=0.0,  coring=False, tools=tools)
-        sat10 = _color_tweak(ogs, sat=10.0, coring=False, tools=tools)
+        sat0  = _color_tweak(ogs, sat=0.0,  tools=tools)
+        sat10 = _color_tweak(ogs, sat=10.0, tools=tools)
     else:
         # Fallback approximation when color.py is unavailable.
         # sat=0 → U and V set to mid-grey (half), luma preserved.
@@ -402,7 +399,7 @@ def SRFComb(
         core.std.ShufflePlanes(sat0,  2, vs.GRAY),
         core.std.ShufflePlanes(sat10, 2, vs.GRAY),
     )
-    lut_expr = f"x {half} = 0 x {half} - abs {peak} * {half} / ?"
+    lut_expr = f"x {half} = 0 x {half} - abs 2.28 * ?"
     cuvmask  = _expr([_expr(diff_u, lut_expr, tools=tools), _expr(diff_v, lut_expr, tools=tools)], "x y max", tools=tools)
 
     # Upscale cuvmask to full luma field dimensions

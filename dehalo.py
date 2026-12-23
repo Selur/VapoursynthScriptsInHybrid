@@ -814,10 +814,10 @@ def Sharpen(clip: vs.VideoNode, amountH: float = 1.0, amountV: Optional[float] =
     conv_mat_v = [outer_weight_v, center_weight_v, outer_weight_v]
     conv_mat_h = [outer_weight_h, center_weight_h, outer_weight_h]
 
-    if math.fabs(amountH) >= 0.00002201361136: # log2(1+1/65536)
+    if math.fabs(amountV) >= 0.00002201361136: # log2(1+1/65536)
         clip = core.std.Convolution(clip, conv_mat_v, planes=planes, mode='v')
 
-    if math.fabs(amountV) >= 0.00002201361136:
+    if math.fabs(amountH) >= 0.00002201361136:
         clip = core.std.Convolution(clip, conv_mat_h, planes=planes, mode='h')
 
     return clip
