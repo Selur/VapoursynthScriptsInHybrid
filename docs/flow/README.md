@@ -1,0 +1,26 @@
+# Filter flowcharts
+
+How the filters in this repository work, step by step. The charts are drawn by hand and show the way the clip takes, not every default value and argument check.
+
+| Page | Functions |
+|---|---|
+| [RemoveDirt](RemoveDirt.md) | `removeDirt.RemoveDirt`, `removeDirt.RemoveDirtMC` |
+| [TemporalDegrain](TemporalDegrain.md) | `degrain.TemporalDegrain` |
+| [QTGMC](QTGMC.md) | `qtgmc.QTGMC` and its helper functions |
+
+## Reading the charts
+
+- Rounded boxes are the input and output, rectangles are steps, diamonds are decisions.
+- A name in parentheses, such as `(mv)`, is a tool family: the `tools` argument decides which plugin does the work.
+- "Tool families" at the top of a page lists every family the functions can reach, including those used by the helpers they call.
+
+## Checking the charts
+
+`python docs/flow/check_flow.py` needs no VapourSynth and changes nothing. It reports
+
+- functions, parameters or tool families on a page that the code does not have, and families the page does not list,
+- links to undefined boxes,
+- pages missing in the table above,
+- functions whose code changed since the chart was last reviewed.
+
+After reviewing a chart against the changed code, run it with `--reviewed PAGE` (for example `--reviewed QTGMC`) to store the new state.
