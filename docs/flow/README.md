@@ -15,6 +15,11 @@ How the filters in this repository work, step by step. The charts are drawn by h
 | [InpaintDelogo](InpaintDelogo.md) | `inpaintdelogo.InpaintDelogo`, `inpaintdelogo.TrackLogo` |
 | [FrameRateConverter](FrameRateConverter.md) | `FrameRateConverter.FrameRateConverter` |
 | [sRestoreMUVs](sRestoreMUVs.md) | `srestore.sRestoreMUVs` |
+| [SpotLess](SpotLess.md) | `SpotLess.SpotLess` |
+| [mClean](mClean.md) | `denoise.mClean` |
+| [BM3D](BM3D.md) | `denoise.BM3D` |
+| [HQDeringmod](HQDeringmod.md) | `dering.HQDeringmod` |
+| [Overlay](Overlay.md) | `misc.Overlay` |
 | [QTGMC](QTGMC.md) | `qtgmc.QTGMC` and its helper functions |
 
 ## Reading the charts
