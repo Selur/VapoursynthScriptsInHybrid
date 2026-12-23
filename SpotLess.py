@@ -2,7 +2,7 @@ from __future__ import annotations
 import vapoursynth as vs
 core = vs.core
 from misc import get_mv, SCDetect
-from helpers import GetPlane, get_expr, tool_function
+from helpers import GetPlane, get_expr, tool_function, zsmooth_namespace
 
 """
 SpotDelta (Spotless + Delta Restore) – VapourSynth Port
@@ -680,7 +680,13 @@ tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
 
         # tools['tmedian'] / tools['ttempsmooth'] pick the implementation, smoother only the order without them
         if   smoother == 'tmedian':  out = tool_function(tools, 'tmedian', 'TemporalMedian', ('tmedian', 'zsmooth'))(ic, radius=radT)
-        elif smoother == 'ttsmooth': out = tool_function(tools, 'ttempsmooth', 'TTempSmooth', ('ttmpsm', 'zsmooth'))(ic, maxr=min(7, radT))
+        elif smoother == 'ttsmooth':
+            smooth_args = dict(maxr=min(7, radT))
+            if zsmooth_namespace(tools, 'ttempsmooth', ('ttmpsm', 'zsmooth'), lambda name: hasattr(core, name)):
+                # zsmooth's own scene detection (scthresh, 12 by default) needs MiscFilters; -1 reads the properties set here
+                ic = SCDetect(ic, threshold=0.12, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools)
+                smooth_args['scthresh'] = -1
+            out = tool_function(tools, 'ttempsmooth', 'TTempSmooth', ('ttmpsm', 'zsmooth'))(ic, **smooth_args)
         elif smoother == 'zsmooth':  out = tool_function(tools, 'tmedian', 'TemporalMedian', ('zsmooth', 'tmedian'))(ic, radius=radT)
         else: raise ValueError(f"Unknown smoother '{smoother}'")
 

@@ -22,7 +22,7 @@ flowchart TD
   CO --> SC["Neighbours beyond a scene change become the current frame, if mScenes (scd)"]
   SC --> SM{"smoother"}
   SM -- "zsmooth, tmedian" --> TM["TemporalMedian over the window (tmedian)"]
-  SM -- "ttsmooth" --> TT["TTempSmooth over the window (ttempsmooth)"]
+  SM -- "ttsmooth" --> TT["TTempSmooth over the window (ttempsmooth, scd)"]
   TM --> MID["Keep the middle frame"]
   TT --> MID
   MID --> IT{"More iterations?"}

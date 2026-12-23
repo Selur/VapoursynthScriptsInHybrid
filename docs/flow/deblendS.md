@@ -15,7 +15,7 @@ flowchart TD
   EN --> Q1{"Rebuild the frame? Only with omode pp0 to pp3"}
   Q1 -- yes --> F1["Blend undone from the neighbouring frames (expr)"]
   Q1 -- no --> Q2{"Chosen frame is a blend, and optical_flow?"}
-  Q2 -- yes --> F2["Interpolated frame, half way to the next one: mvtools or svp (mv)"]
+  Q2 -- yes --> F2["Interpolated from the frames before and after it: mvtools or svp (mv)"]
   Q2 -- no --> Q3{"Two near-identical frames to merge?"}
   Q3 -- yes --> F3["Mean of the frame and the next one"]
   Q3 -- no --> F4["Source frame"]

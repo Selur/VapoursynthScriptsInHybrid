@@ -1165,17 +1165,20 @@ def deblendS(
 
     pp_clip = _build_pp_clip(clip, omode, tools=tools) if bom else None
 
-    if optical_flow:
+    if optical_flow and clip.num_frames > 2:
+        # Interpolate between the neighbours of a frame, never from the frame itself: it is the blend that gets replaced.
+        # Frame 2n is n-1, frame 2n+1 is n+1; only the interpolation inside each pair is kept.
+        of_input = core.std.Interleave([clip[0] + clip[:-1], clip[1:] + clip[-1]])
         engine_name = optical_flow_engine.lower().strip()
         if engine_name == "svp":
-            of_clip = _build_of_clip_svp(clip)
+            of_clip = _build_of_clip_svp(of_input)[::2]
         else:
             # "mvtools-sf" is an explicit request for MVTools-sf, so skip
             # MVUtensils and fall back to MVTools2 if mvsf is missing.
             of_clip = _build_of_clip(
-                clip, pel=of_pel, blksize=of_blksize,
+                of_input, pel=of_pel, blksize=of_blksize,
                 prefer_sf=engine_name in ("mvtools-sf", "mvtools_sf"), tools=tools,
-            )
+            )[::2]
     else:
         of_clip = None
 
@@ -1311,7 +1314,7 @@ def _build_of_clip(
     tools: Optional[Mapping[str, str]]           = None,
 ) -> vs.VideoNode:
     """
-    Build the motion-compensated clip used to reconstruct blend frames.
+    Build the clip whose frame n lies half way between the frames n and n+1 of the input.
 
     prefer_sf -- set for optical_flow_engine="mvtools-sf".  Moves
                  MVTools-sf to the front of the preference order:

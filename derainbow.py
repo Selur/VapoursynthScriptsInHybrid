@@ -596,7 +596,7 @@ def SRFComb2(
     luma_edge = _mt_logic(e_h, e_v, "min", tools=tools)
     luma_mask = _mt_logic(luma_edge, core.std.Invert(oY), "min", tools=tools)
 
-    # AviSynth uses horizontal-only expand for PAL; vertical+horizontal for NTSC
+    # like the AviSynth original: PAL expands in all directions, NTSC only horizontally
     if pal:
         luma_mask = _mt_expand(luma_mask, 2)
     else:

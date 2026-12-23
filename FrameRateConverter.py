@@ -125,7 +125,7 @@ def FrameRateConverter(C: vs.VideoNode, newNum: Optional[int] = None, newDen: Op
     if newNum == C.fps_num * 2 and newDen == C.fps_den:
         frameDouble = True
     defH        = max(C.height, C.width//4*3)
-    blkSize     = blkSize or (8 if defH<360 else 12 if defH<750 else 16 if defH<1200 else 24 if defH<1600 else 32)
+    blkSize     = blkSize or (8 if defH<750 else 16 if defH<1600 else 32) # 12 and 24 exist only in AviSynth's MVTools
     blkSizeV    = blkSizeV or blkSize
     maskThr     = maskThr if maskThr is not None else (80 if pset==P_RIFE or pset==P_RIFEANIME else 95)
     maskOcc     = (maskOcc if maskOcc is not None else 125) if maskThr > 0 else 0
