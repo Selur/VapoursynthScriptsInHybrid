@@ -10,6 +10,11 @@ How the filters in this repository work, step by step. The charts are drawn by h
 | [SMDegrain](SMDegrain.md) | `smdegrain.SMDegrain` |
 | [MCTemporalDenoise](MCTemporalDenoise.md) | `denoise.MCTemporalDenoise` |
 | [LSFmod](LSFmod.md) | `sharpen.LSFmod` |
+| [HybridFuPP](HybridFuPP.md) | `fupp.HybridFuPP` |
+| [GradFun3](GradFun3.md) | `deband.GradFun3` |
+| [InpaintDelogo](InpaintDelogo.md) | `inpaintdelogo.InpaintDelogo`, `inpaintdelogo.TrackLogo` |
+| [FrameRateConverter](FrameRateConverter.md) | `FrameRateConverter.FrameRateConverter` |
+| [sRestoreMUVs](sRestoreMUVs.md) | `srestore.sRestoreMUVs` |
 | [QTGMC](QTGMC.md) | `qtgmc.QTGMC` and its helper functions |
 
 ## Reading the charts

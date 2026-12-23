@@ -1,9 +1,14 @@
 {
+  "FrameRateConverter": "0883621ce6a31a42",
+  "GradFun3": "beb193194453c268",
+  "HybridFuPP": "0c7051c13d912891",
+  "InpaintDelogo": "576bdf0537e119b6",
   "LSFmod": "3df0f21fb126bb30",
   "MCTemporalDenoise": "7662b88fc68e3c48",
   "QTGMC": "334badb4e9af4656",
   "RemoveDirt": "c86e8ff333f3ad31",
   "SMDegrain": "20ce32edbd5e76f1",
   "TemporalDegrain": "98bd7e084d796db5",
-  "TemporalDegrain2": "e2cc7fafd287dbd8"
+  "TemporalDegrain2": "e2cc7fafd287dbd8",
+  "sRestoreMUVs": "f51c0c9854c0b1f6"
 }
