@@ -4,14 +4,17 @@ from vapoursynth import core
 import vapoursynth as vs
 
 # field matching and bob motion statistics for an interlace check
-# analyse() returns the analysed frames unchanged and writes two lines per requested frame to 'log':
+# analyse() returns the analysed frames unchanged and writes three lines per requested frame to 'log':
 #   <frame> <match tff> <combed tff> <drop tff> <diff tff> <match bff> <combed bff> <drop bff> <diff bff>
 #   b <frame> <move across> <move inside> <reverse across> <reverse inside> for tff, the same four for bff
+#   m <frame> <xx> <xy> <yy> of the across step and of the inside step for tff, the same six for bff
 # match: VFM VFMMatch (0 = p, 1 = c, 2 = n), combed: VFM _Combed (0/1), drop: VDecimate dry run VDecimateDrop (0/1),
 # diff: VDecimateMaxBlockDiff, the largest block difference to the previous matched frame (near 0 for a repeated frame)
 # bob steps: 'across' goes from the second field of the previous frame to the first field of the frame, 'inside' between its fields
 # move: per mille of the blocks moving in that step; reverse: per mille of the blocks moving in that step and the next one whose motion turns back
 # -1 where the step has no motion vectors, reverse also where fewer than 1% of the blocks move in both steps
+# blend fit of a bob step: with x = previous field - next field and y = field - next field, ten times the mean of x*x, x*y and y*y;
+# xy / xx is the weight of the previous field in the best mix of the two neighbours, 1 - xy*xy / (xx*yy) the share of y that mix leaves unexplained
 # the frame number counts the returned clip, so frame // length is the segment it belongs to
 
 _BLOCK = 16
@@ -40,11 +43,15 @@ def _moving(x: str, y: str) -> str:
   return '{0} 128 - abs {1} 128 - abs + 2 >='.format(x, y)
 
 
-def _bobMotion(clip: vs.VideoNode, fieldBased: int) -> list[vs.VideoNode]:
-  """Per frame of 'clip': PlaneStats clips of the across and inside bob steps with the given field order."""
+def _bob(clip: vs.VideoNode, fieldBased: int) -> vs.VideoNode:
   bob = core.resize.Bob(core.std.SetFieldBased(clip, fieldBased))
   if bob.width > 1024:
     bob = core.resize.Bilinear(bob, bob.width // 4 * 2, bob.height // 4 * 2)
+  return bob
+
+
+def _bobMotion(bob: vs.VideoNode) -> list[vs.VideoNode]:
+  """Per frame of the bobbed source: PlaneStats clips of the across and inside bob steps."""
   vectors = core.mv.Analyse(core.mv.Super(bob, pel=1), isb=False, delta=1, blksize=_BLOCK)
 
   def component(kind: int) -> vs.VideoNode:
@@ -68,6 +75,24 @@ def _bobMotion(clip: vs.VideoNode, fieldBased: int) -> list[vs.VideoNode]:
   return [share([acrossX, acrossY], moved), share([insideX, insideY], moved),
           share(step, turned), share(step, both), share(following, turned), share(following, both),
           core.std.PlaneStats(acrossX), core.std.PlaneStats(insideX), core.std.PlaneStats(nextX)]
+
+
+def _blendFit(bob: vs.VideoNode) -> list[vs.VideoNode]:
+  """Per frame of the bobbed source: PlaneStats clips of x*x, x*y and y*y for the across and the inside step."""
+  # blurred vertically, the two field parities of a still detail agree
+  luma = core.std.Convolution(core.std.ShufflePlanes(bob, 0, vs.GRAY), [1, 2, 1], mode='v')
+  previous = luma[0] + luma[:-1]
+  following = luma[1:] + luma[-1]
+  nodes = []
+  for expr in ('x z - dup *', 'x z - y z - *', 'y z - dup *'):
+    stats = core.std.PlaneStats(core.std.Expr([previous, luma, following], expr, format=vs.GRAYS))
+    nodes += [stats[0::2], stats[1::2]]
+  # across: xx, xy, yy, then inside
+  return nodes[0::2] + nodes[1::2]
+
+
+def _blendRow(f: list[vs.VideoFrame]) -> str:
+  return ' '.join('%d' % round(10 * float(frame.props['PlaneStatsAverage'])) for frame in f)
 
 
 def _bobRow(f: list[vs.VideoFrame]) -> str:
@@ -110,7 +135,9 @@ def analyse(clip: vs.VideoNode, log: str, segments: int = 5, length: int = 300) 
 
   topMatched, topDecimated = _matching(work, 1)
   bottomMatched, bottomDecimated = _matching(work, 0)
-  nodes = [topMatched, topDecimated, bottomMatched, bottomDecimated] + _bobMotion(work, 2) + _bobMotion(work, 1)
+  topBob, bottomBob = _bob(work, 2), _bob(work, 1)
+  nodes = [topMatched, topDecimated, bottomMatched, bottomDecimated] + _bobMotion(topBob) + _bobMotion(bottomBob)
+  nodes += _blendFit(topBob) + _blendFit(bottomBob)
   props = [_select(node, starts, length) for node in nodes]
   output = _select(clip, starts, length)
 
@@ -124,6 +151,7 @@ def analyse(clip: vs.VideoNode, log: str, segments: int = 5, length: int = 300) 
 
   def _log(n: int, f: list[vs.VideoFrame]) -> vs.VideoFrame:
     lines = '%d %s %s\nb %d %s %s\n' % (n, _row(f[1], f[2]), _row(f[3], f[4]), n, _bobRow(f[5:14]), _bobRow(f[14:23]))
+    lines += 'm %d %s %s\n' % (n, _blendRow(f[23:29]), _blendRow(f[29:35]))
     with lock:
       with open(log, 'a', encoding='utf-8') as file:
         file.write(lines)
