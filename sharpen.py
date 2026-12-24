@@ -821,7 +821,7 @@ def ContraSharpening(
     if radius is None:
         radius = 1
 
-    neutral = 1 << (denoised.format.bits_per_sample - 1)
+    neutral = 1 << (denoised.format.bits_per_sample - 1) if denoised.format.sample_type == vs.INTEGER else 0
 
     plane_range = range(denoised.format.num_planes)
 

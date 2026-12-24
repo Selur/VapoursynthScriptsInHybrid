@@ -48,6 +48,7 @@ def SMDegrain(input: vs.VideoNode, tr: int = 2, thSAD: int = 300, thSADC: Option
     # LFR: Dogway's Low Frequency Restore; True = 300 Hz cutoff at 1920 wide, a number = cutoff in Hz (at least 50), False/0 = off.
     # DCTFlicker: with LFR, calms the restored low frequencies with a second, temporal SMDegrain pass on them.
     # bm3d_backend: BM3D implementation for prefilter 5 ('bm3dcuda', 'bm3dhip', 'bm3dmetal', 'bm3dvk2', 'bm3dvk', 'vsfeel', 'bm3dcpu', 'bm3d', 'vszip'); None = first one loaded.
+    # Float input (32 bit) needs mvutensils or mvsf; a limited range float clip has black at 0.0 and white at 1.0.
     if not isinstance(input, vs.VideoNode):
         raise vs.Error('SMDegrain: This is not a clip')
 
@@ -55,7 +56,10 @@ def SMDegrain(input: vs.VideoNode, tr: int = 2, thSAD: int = 300, thSADC: Option
         plane = 0
         chroma = False
 
-    peak = (1 << input.format.bits_per_sample) - 1
+    is_float = input.format.sample_type == vs.FLOAT
+    if is_float and input.format.bits_per_sample != 32:
+        raise vs.Error('SMDegrain: float input must be 32 bit')
+    peak = 1.0 if is_float else (1 << input.format.bits_per_sample) - 1
 
     # Defaults & Conditionals
     GlobalR = (Globals == 1)
@@ -154,6 +158,8 @@ def SMDegrain(input: vs.VideoNode, tr: int = 2, thSAD: int = 300, thSADC: Option
         refine_passes = max_passes
 
     MV = get_mv(tools)
+    if is_float and not MV.use_mvu and not hasattr(core, 'mvsf'):
+        raise vs.Error('SMDegrain: float input needs mvutensils (or mvsf), mvtools takes integer clips only')
     max_tr = MV.max_degrain_radius(input)
     if max_tr is not None and tr > max_tr:
         warnings.warn(f'SMDegrain: tr={tr} exceeds the largest radius the motion vector plugin supports, using {max_tr}', stacklevel=2)
@@ -181,7 +187,12 @@ def SMDegrain(input: vs.VideoNode, tr: int = 2, thSAD: int = 300, thSADC: Option
         elif prefilter <= -1:
             pref = inputP
         elif prefilter == 3:
-            expr = 'x {i} < {peak} x {j} > 0 {peak} x {i} - {peak} {j} {i} - / * - ? ?'.format(i=scale(16, peak), j=scale(75, peak), peak=peak)
+            # The 8-bit levels 16 and 75; a limited range float clip is stretched to 0..1, so they move with it.
+            if is_float and tv_range:
+                low, high = 0.0, (75 - 16) / 219
+            else:
+                low, high = scale(16, peak), scale(75, peak)
+            expr = 'x {i} < {peak} x {j} > 0 {peak} x {i} - {peak} {j} {i} - / * - ? ?'.format(i=low, j=high, peak=peak)
             # Takes the first DFTTest implementation that is loaded, GPU ones first.
             filtered = DFTTest(inputP, tbsize=1, slocation=[0.0,4.0, 0.2,9.0, 1.0,15.0], planes=planes, tools=tools)
             pref = core.std.MaskedMerge(filtered, inputP, EXPR(GetPlane(inputP, 0), expr=[expr]), planes=planes)
@@ -326,7 +337,11 @@ def _lfr_unsharp(clip: vs.VideoNode, strength: float, planes: Sequence[int], too
                  box(clip, planes=planes, hradius=0, hpasses=0, vradius=radius + 1, vpasses=1)], expr=mix)
     blur = EXPR([box(blur, planes=planes, hradius=radius, hpasses=1, vradius=0, vpasses=0),
                  box(blur, planes=planes, hradius=radius + 1, hpasses=1, vradius=0, vpasses=0)], expr=mix)
-    return EXPR([clip, blur], expr=[f'x x y - {strength} * +' if p in planes else '' for p in range(clip.format.num_planes)])
+    if clip.format.sample_type == vs.INTEGER:
+        return EXPR([clip, blur], expr=[f'x x y - {strength} * +' if p in planes else '' for p in range(clip.format.num_planes)])
+    # An integer clip clips at its limits by itself; a float clip has to be told (chroma is centred at 0).
+    limits = ['0 max 1 min'] + ['-0.5 max 0.5 min'] * 2
+    return EXPR([clip, blur], expr=[f'x x y - {strength} * + {limits[p]}' if p in planes else '' for p in range(clip.format.num_planes)])
 
 def _lfr_mask(vectors: Sequence[vs.VideoNode], luma: vs.VideoNode, gamma: float, thscd1: int, thscd2: int, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
     '''Average SAD mask of all vectors (Dogway: ml=50, ysc=255) in the format of luma, full range.'''
@@ -362,11 +377,11 @@ def _average(clips: Sequence[vs.VideoNode], tools: Optional[Mapping[str, str]] =
 def _bm3d_prefilter(clip: vs.VideoNode, chroma: bool, device: Optional[int], backend: Optional[str] = None, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
     '''BM3D prefilter like Dogway's ex_BM3D preset "normal" (sigma 10, chroma 5, radius 1) on the chosen or first loaded BM3D plugin.'''
     fmt = clip.format
-    if fmt.sample_type != vs.INTEGER:
-        raise vs.Error('SMDegrain: prefilter 5 (BM3D) needs an integer clip')
     params: Dict[str, Any] = dict(radius=1, block_step=4, bm_range=16, ps_range=5, device_id=device if isinstance(device, int) else None,
                   backend=backend, tools=tools)
     expr = get_expr(tools)
+    if fmt.sample_type != vs.INTEGER:
+        return _bm3d_prefilter_float(clip, chroma, params)
     if chroma and fmt.color_family != vs.GRAY and bm3d_implementation(backend, tools) == 'bm3dvk2':
         try:
             return _bm3dvk2_prefilter(clip, params)
@@ -385,6 +400,16 @@ def _bm3d_prefilter(clip: vs.VideoNode, chroma: bool, device: Optional[int], bac
     peak = (1 << fmt.bits_per_sample) - 1
     work = BM3D(expr(luma, f'x {peak} /', format=vs.GRAYS), sigma=[10.0], **params)
     work = expr(work, f'x {peak} *', format=luma.format.id)
+    return work if fmt.color_family == vs.GRAY else core.std.ShufflePlanes([work, clip], [0, 1, 2], vs.YUV)
+
+def _bm3d_prefilter_float(clip: vs.VideoNode, chroma: bool, params: Dict[str, Any]) -> vs.VideoNode:
+    '''The BM3D prefilter for a 32 bit float clip: no scaling, chroma together with luma at 4:4:4.'''
+    fmt = clip.format
+    if chroma and fmt.color_family != vs.GRAY:
+        work = clip if fmt.id == vs.YUV444PS else core.resize.Bicubic(clip, format=vs.YUV444PS)
+        work = BM3D(work, sigma=[10.0, 5.0, 5.0], chroma=True, **params)
+        return work if fmt.id == vs.YUV444PS else core.resize.Bicubic(work, format=fmt.id, chromaloc=_chroma_location(clip))
+    work = BM3D(core.std.ShufflePlanes(clip, 0, vs.GRAY), sigma=[10.0], **params)
     return work if fmt.color_family == vs.GRAY else core.std.ShufflePlanes([work, clip], [0, 1, 2], vs.YUV)
 
 def _bm3dvk2_prefilter(clip: vs.VideoNode, params: Dict[str, Any]) -> vs.VideoNode:
@@ -415,13 +440,19 @@ def _dgdenoise_prefilter(clip: vs.VideoNode, chroma: bool, device: Optional[int]
         work_format = vs.YUV420P8
     else:
         work_format = vs.YUV420P16
+    # A float clip goes to 16 bit and back at full range: its values stay where they are, whatever the range tag says.
+    full = dict(range_in=vs.RANGE_FULL, range=vs.RANGE_FULL) if fmt.sample_type == vs.FLOAT else {}
     if work.format.id != work_format:
-        work = core.resize.Bicubic(work, format=work_format)
+        work = core.resize.Bicubic(work, format=work_format, **full)
     work = core.dgdenoise.DGDenoise(work, strength=0.10, cstrength=0.05 if chroma and not gray else 0.0,
                                     device=device if isinstance(device, int) and device >= 0 else 255)
     if gray:
         work = core.std.ShufflePlanes(work, 0, vs.GRAY)
-    return work if work.format.id == fmt.id else core.resize.Bicubic(work, format=fmt.id)
+    if work.format.id == fmt.id:
+        return work
+    work = core.resize.Bicubic(work, format=fmt.id, **full)
+    # zimg tags the result with the range it was told; the clip keeps the tag it came with
+    return core.std.CopyFrameProps(work, clip, props=['_Range']) if full else work
 
 def _scale_csad(luma: bool, chroma: bool, fmt: vs.VideoFormat, is_hd: bool) -> int:
     '''Dogway's scaleCSAD exponent (MDegrain mode): how much chroma counts in the SAD relative to luma.'''
