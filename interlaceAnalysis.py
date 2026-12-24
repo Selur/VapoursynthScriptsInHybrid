@@ -18,6 +18,8 @@ import vapoursynth as vs
 # the frame number counts the returned clip, so frame // length is the segment it belongs to
 
 _BLOCK = 16
+# keeps the product of two differences positive in a 16 bit clip
+_OFFSET = 16384
 
 
 def _segmentStarts(frames: int, segments: int, length: int) -> list[int]:
@@ -83,16 +85,23 @@ def _blendFit(bob: vs.VideoNode) -> list[vs.VideoNode]:
   luma = core.std.Convolution(core.std.ShufflePlanes(bob, 0, vs.GRAY), [1, 2, 1], mode='v')
   previous = luma[0] + luma[:-1]
   following = luma[1:] + luma[-1]
+  # differences around 128 and their products from lookup tables: no expression to compile or to interpret
+  x = core.std.MakeDiff(previous, following)
+  y = core.std.MakeDiff(luma, following)
+  square = [(value - 128) * (value - 128) for value in range(256)]
+  products = [core.std.Lut(x, lut=square, bits=16), core.std.Lut2(x, y, function=lambda x, y: (x - 128) * (y - 128) + _OFFSET, bits=16),
+              core.std.Lut(y, lut=square, bits=16)]
   nodes = []
-  for expr in ('x z - dup *', 'x z - y z - *', 'y z - dup *'):
-    stats = core.std.PlaneStats(core.std.Expr([previous, luma, following], expr, format=vs.GRAYS))
+  for product in products:
+    stats = core.std.PlaneStats(product)
     nodes += [stats[0::2], stats[1::2]]
   # across: xx, xy, yy, then inside
   return nodes[0::2] + nodes[1::2]
 
 
 def _blendRow(f: list[vs.VideoFrame]) -> str:
-  return ' '.join('%d' % round(10 * float(frame.props['PlaneStatsAverage'])) for frame in f)
+  # f: xx, xy, yy of the across step, then of the inside step; the average of a 16 bit clip comes as a share of 65535
+  return ' '.join('%d' % round(10 * (65535 * float(frame.props['PlaneStatsAverage']) - (_OFFSET if i % 3 == 1 else 0))) for i, frame in enumerate(f))
 
 
 def _bobRow(f: list[vs.VideoFrame]) -> str:
