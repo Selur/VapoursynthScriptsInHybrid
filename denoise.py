@@ -1074,7 +1074,7 @@ def BM3D(clip: vs.VideoNode, sigma: Union[float, Sequence[float]] = 5.0,
         # vsfeel matches the opponent colour planes on luma like core.bm3d only with chroma (measured: equal to 1e-6)
         if use_chroma or (name == 'vsfeel' and rgb and planes == 3):
             options['chroma'] = True
-        if name not in ('bm3dcpu', 'bm3dvk') and device_id is not None:
+        if name not in ('bm3dcpu', 'bm3dvk', 'vsfeel') and device_id is not None:
             options['device_id'] = device_id
         if name in ('bm3dcuda', 'bm3dhip') and fast is not None:
             options['fast'] = int(fast)

@@ -89,7 +89,7 @@ def _placebodeband(clip, tools, device):
         return core.vszip.DebandPlacebo(clip, iterations=2, threshold=4.0, radius=16.0, grain=0.0, **arguments)
     if value == 'vszipvk':
         return helpers.vszip_vk('DebandPlacebo')(clip, iterations=2, threshold=4.0, radius=16.0, grain=0.0, **arguments)
-    if value != 'placebo' and device is not None:
+    if value not in ('placebo', 'vsfeel') and device is not None:
         arguments['device_id'] = device
     # vsfeel rejects 8 bit; Hybrid's PlaceboDeband converts to 16 bit for it like this and downloads its GPU frames
     if value == 'vsfeel' and clip.format.bits_per_sample != 16:

@@ -984,8 +984,7 @@ def DFTTest(clip: vs.VideoNode, cuda: Optional[bool] = None, tools: Optional[Map
             kwargs['device_id'] = device_id
         return core.vszipcu.DFTTest(clip, **kwargs)
     if name == 'vsfeel':
-        if on_device:
-            kwargs['device_id'] = device_id
+        # no device argument: vsfeel runs on the device of the core (device_id did nothing and is gone in 2.0)
         work = clip
         if clip.format.sample_type == vs.INTEGER and clip.format.bits_per_sample != 16:
             work = core.resize.Point(clip, format=clip.format.replace(bits_per_sample=16))
@@ -1048,7 +1047,7 @@ def BM3D(clip: vs.VideoNode, sigma: Sequence[float], radius: int = 0, block_step
                                    ps_num=[ps_num], ps_range=[ps_range], chroma=int(chroma))
         kwargs = dict(sigma=list(sigma), radius=radius, block_step=block_step, bm_range=bm_range, ps_num=ps_num,
                       ps_range=ps_range, chroma=chroma)
-        if name not in ('bm3dcpu', 'bm3dvk') and device_id is not None and device_id >= 0:
+        if name not in ('bm3dcpu', 'bm3dvk', 'vsfeel') and device_id is not None and device_id >= 0:
             kwargs['device_id'] = device_id
         # vsfeel registers BM3D, BM3Dv2 is only its alias
         out = getattr(core, name).BM3D(clip, **kwargs) if name == 'vsfeel' else getattr(core, name).BM3Dv2(clip, **kwargs)
