@@ -310,6 +310,9 @@ def _build_detection_clips(
            the detection clip first.  det is returned unscaled because
            the motion metric it feeds is not measured in those modes.
     """
+    # resize scales frames flagged as interlaced field by field, which changes the statistics; the flag may even depend on
+    # the order in which the source filter is asked for its frames. Only the detection clip is affected.
+    dclip = dclip.std.SetFieldBased(0)
     if dclip.format.id != vs.YUV420P8:
         dclip = dclip.resize.Bicubic(format=vs.YUV420P8)
 
@@ -1213,7 +1216,11 @@ def deblendS(
         src = mec if use_mec else clip
         return src[max(0, min(t, src.num_frames - 1))]
 
-    output = clip.std.FrameEval(eval=_select)
+    # Requesting the statistics of frame n along with it lets the core compute them for several frames in parallel;
+    # the engine then takes them from the cache instead of waiting for them one by one.
+    stats = [(c + c[-1] * max(1, clip.num_frames - c.num_frames))[:clip.num_frames]
+             for c in (bclp_s, dclp_s, dc_motion) if c is not None]
+    output = clip.std.FrameEval(eval=lambda n, f: _select(n), prop_src=stats)
 
     if show_debug:
         def _stamp(n: int, f: vs.VideoFrame) -> vs.VideoFrame:
