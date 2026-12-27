@@ -6,7 +6,7 @@ import math
 from functools import partial
 from typing import Optional, Union, Sequence, Any, Dict, Callable, Mapping
 
-from helpers import GetPlane, BoxFilter, scale, get_expr, get_rg, pick_tool, f3kdb_usable, f3kdb_function, zsmooth_namespace, type_error, value_error
+from helpers import GetPlane, BoxFilter, scale, expr_backend, get_expr, get_rg, pick_tool, f3kdb_usable, f3kdb_function, zsmooth_namespace, type_error, value_error
 from misc import SCDetect
 
 # taken from adjust
@@ -596,95 +596,50 @@ def AutoGainZ(
 
 
 # auto white from https://www.vapoursynth.com/doc/functions/frameeval.html
-def AutoWhiteAdjust(n: int, f: Sequence[vs.VideoFrame], clip: vs.VideoNode, core: vs.Core, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
+def _auto_white_std(clip: vs.VideoNode, stats: vs.VideoNode, keys: Sequence[str]) -> vs.VideoNode:
+    """Gains per frame in Python, for std.Expr, which cannot read frame properties."""
     small_number = 1e-9
 
-    # Extract per-plane averages from PlaneStats props
-    red   = f[0].props['PlaneStatsAverage']
-    green = f[1].props['PlaneStatsAverage']
-    blue  = f[2].props['PlaneStatsAverage']
+    def adjust(n: int, f: vs.VideoFrame) -> vs.VideoNode:
+        averages = [f.props[key] for key in keys]
+        corrections = [max(averages) / max(average, small_number) for average in averages]
+        norm = max(averages[2], math.sqrt(sum(c * c for c in corrections) / 3), small_number)
+        return core.std.Expr(clip, expr=[f"x {c / norm} *" for c in corrections])
 
-    max_rgb = max(red, green, blue)
+    return core.std.FrameEval(clip, adjust, prop_src=stats)
 
-    red_corr   = max_rgb / max(red, small_number)
-    green_corr = max_rgb / max(green, small_number)
-    blue_corr  = max_rgb / max(blue, small_number)
 
-    norm = max(blue, math.sqrt(red_corr**2 + green_corr**2 + blue_corr**2) / math.sqrt(3), small_number)
-
-    r_gain = red_corr / norm
-    g_gain = green_corr / norm
-    b_gain = blue_corr / norm
-
-    # Use Akarin / Expr depending on availability
-    EXPR = get_expr(tools)
-
-    return EXPR(clip, expr=[f"x {r_gain} *", f"x {g_gain} *", f"x {b_gain} *"])
-
-# AutoWhiteAdjustZ version using vszip
-def AutoWhiteAdjustZ(clip: vs.VideoNode, r: float, g: float, b: float, core: vs.Core, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
-    small_number = 1e-9
-
-    # Compute per-plane correction factors
-    max_rgb = max(r, g, b)
-
-    red_corr   = max_rgb / max(r, small_number)
-    green_corr = max_rgb / max(g, small_number)
-    blue_corr  = max_rgb / max(b, small_number)
-
-    # Use the passed parameter 'b' instead of undefined 'blue'
-    norm = max(b, math.sqrt(red_corr**2 + green_corr**2 + blue_corr**2) / math.sqrt(3), small_number)
-
-    r_gain = red_corr / norm
-    g_gain = green_corr / norm
-    b_gain = blue_corr / norm
-
-    # Select the fastest available expression filter
-    EXPR = get_expr(tools)
-
-    return EXPR(clip, expr=[f"x {r_gain} *", f"x {g_gain} *", f"x {b_gain} *"])
-
-###
-# AutoWhite is a function that takes a video clip as an input and calculates the average color values for each of the three color planes (red, green, blue).
-# The AutoWhiteAdjust function is then used to adjust the white balance of the input clip based on the color balance of the individual frames.
-# This function calculates the correction gain for each color plane (red, green, blue) based on the average color values of each plane, and applies the correction gain to each pixel in the input clip.
-# The output is a video clip with corrected white balance.
-###
 def AutoWhite(clip: vs.VideoNode, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
-    if pick_tool(tools, 'planestats', ('vszip', 'std'), lambda name: name == 'std' or hasattr(core, 'vszip')) == 'vszip':
-      return AutoWhiteZ(clip, tools=tools)
-    # Compute per-plane stats separately (required for correct output)
-    r_avg = core.std.PlaneStats(clip, plane=0)
-    g_avg = core.std.PlaneStats(clip, plane=1)
-    b_avg = core.std.PlaneStats(clip, plane=2)
+    """
+    Automatic white balance of an RGB clip: every frame gets one gain per plane, calculated from the averages of its planes.
+    """
+    vszip = pick_tool(tools, 'planestats', ('vszip', 'std'), lambda name: name == 'std' or hasattr(core, 'vszip')) == 'vszip'
+    stats = clip
+    for plane in range(3):
+        if vszip:
+            stats = core.vszip.PlaneAverage(stats, exclude=[-1], planes=[plane], prop=f"AutoWhite{plane}")
+        else:
+            stats = core.std.PlaneStats(stats, plane=plane, prop=f"AutoWhite{plane}")
+    keys = [f"AutoWhite{plane}{'Avg' if vszip else 'Average'}" for plane in range(3)]
 
-    # Use FrameEval with partial to avoid repeated Python lookups
-    return core.std.FrameEval(clip, partial(AutoWhiteAdjust, clip=clip, core=core, tools=tools), prop_src=[r_avg, g_avg, b_avg])
+    if expr_backend(tools) == 'std':
+        return _auto_white_std(clip, stats, keys)
+
+    # the averages are read from the second clip, so the output keeps the properties of the input
+    red, green, blue = (f"y.{key}" for key in keys)
+    corrections = [f"{red} {green} max {blue} max {average} 1e-9 max /" for average in (red, green, blue)]
+    squares = ' '.join(f"{correction} dup *" for correction in corrections)
+    norm = f"{blue} {squares} + + 3 / sqrt max 1e-9 max"
+    return get_expr(tools)([clip, stats], expr=[f"x {correction} {norm} / *" for correction in corrections])
 
 
-
-# AutoWhite version using vszip
 def AutoWhiteZ(clip: vs.VideoNode, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
-    # One PlaneAverage per plane
-    r_avg = core.vszip.PlaneAverage(clip, exclude=[-1], planes=[0], prop="r_avg")
-    g_avg = core.vszip.PlaneAverage(clip, exclude=[-1], planes=[1], prop="g_avg")
-    b_avg = core.vszip.PlaneAverage(clip, exclude=[-1], planes=[2], prop="b_avg")
-
-    # FrameEval receives a list of three frames
-    return core.std.FrameEval(
-        clip,
-        lambda n, f: AutoWhiteAdjustZ(
-            clip,
-            r=f[0].props['r_avgAvg'],  # correct property name
-            g=f[1].props['g_avgAvg'],
-            b=f[2].props['b_avgAvg'],
-            core=core,
-            tools=tools
-        ),
-        prop_src=[r_avg, g_avg, b_avg]
-    )
-
-
+    """
+    AutoWhite with vszip PlaneAverage statistics.
+    """
+    tools = dict(tools or {})
+    tools['planestats'] = 'vszip'
+    return AutoWhite(clip, tools=tools)
 
 
 # ToneMapping Simple
