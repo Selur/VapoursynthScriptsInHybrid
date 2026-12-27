@@ -20,8 +20,9 @@ def ChangeFPS(clip: vs.VideoNode, target_fps_num: int, target_fps_den: int = 1) 
     factor = (target_fps_num / target_fps_den) * (clip.fps_den / clip.fps_num)
     new_length = round(len(clip) * factor)
 
-    # Precompute a lookup table of the frame indices
-    lookup = [min(round(n / factor), len(clip) - 1) for n in range(new_length)]
+    # Precompute a lookup table of the frame indices; rounded down like ChangeFPS in AviSynth, sRestore and DeblendS rely on it
+    step_num, step_den = clip.fps_num * target_fps_den, clip.fps_den * target_fps_num
+    lookup = [min(n * step_num // step_den, len(clip) - 1) for n in range(new_length)]
 
     # FrameEval function
     def frame_adjuster(n: int, clip: vs.VideoNode, lookup: Sequence[int]) -> vs.VideoNode:
