@@ -2,10 +2,11 @@ from __future__ import annotations
 from vapoursynth import core
 import vapoursynth as vs
 
+import math
 import warnings
 from typing import Optional, Union, Sequence, List, Mapping, Any, Callable, Dict
 
-from helpers import get_expr, pick_tool, pick_zsmooth
+from helpers import get_expr, pick_tool, pick_zsmooth, tool_namespace
 
 def Overlay(
     base: vs.VideoNode,
@@ -1731,3 +1732,144 @@ def get_mv(tools: Optional[Mapping[str, str]] = None) -> MotionVectors:
         kwargs = dict(_MV_CHOICES[choice][0]) if choice else {}
         _MV_BY_TOOL[key] = MotionVectors(**kwargs, tools={'expr': expr} if expr else None)
     return _MV_BY_TOOL[key]
+
+
+def FramesBetween(clip: vs.VideoNode, engine: str = 'mvtools', pel: int = 2, blksize: int = 16, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
+    '''
+    Frame n of the result lies half way between the frames n-1 and n+1 of the clip, interpolated along the motion; the frame n
+    itself is not used. Meant for replacing single frames that are known to be bad, like blends.
+
+    engine:  "mvtools" (MVUtensils, MVTools-sf, MVTools; mvgpu when tools name it), "mvtools-sf" (MVTools-sf first) or "svp".
+    pel, blksize: motion search of the mvtools engines.
+    '''
+    pairs = core.std.Interleave([clip[0] + clip[:-1], clip[1:] + clip[-1]])
+    engine = engine.lower().strip()
+    if engine == 'svp':
+        return _frames_between_svp(pairs)[::2]
+    return _frames_between_mv(pairs, pel=pel, blksize=blksize, prefer_sf=engine in ('mvtools-sf', 'mvtools_sf'), tools=tools)[::2]
+
+
+def _frames_between_mv(
+    clip:      vs.VideoNode,
+    pel:       int  = 2,
+    blksize:   int  = 16,
+    prefer_sf: bool = False,
+    tools: Optional[Mapping[str, str]]           = None,
+) -> vs.VideoNode:
+    """
+    Build the clip whose frame n lies half way between the frames n and n+1 of the input.
+
+    prefer_sf -- set for engine="mvtools-sf".  Moves
+                 MVTools-sf to the front of the preference order:
+                     core.mvsf -> core.mvu -> core.mv
+                 With prefer_sf=False ("mvtools") the order is
+                     core.mvu -> core.mvsf -> core.mv
+                 Either way MVUtensils is only skipped when the plugin
+                 that was explicitly asked for is actually installed.
+    """
+    fmt_orig = clip.format
+    order = ('mvsf', 'mvutensils', 'mv') if prefer_sf else ('mvutensils', 'mvsf', 'mv')
+    # mvgpu (mvutensilsvk) takes the arguments of mvutensils; only used when tools name it
+    backend = pick_tool(tools, 'mv', order, lambda name: hasattr(core, tool_namespace('mv', name)), candidates=order + ('mvgpu',))
+
+    if backend in ('mvutensils', 'mvgpu'):
+        mv       = getattr(core, tool_namespace('mv', backend))
+        overlap  = blksize // 2
+
+        needs_conv = False
+        if fmt_orig.sample_type == vs.FLOAT and fmt_orig.bits_per_sample != 32:
+            target_fmt = fmt_orig.replace(bits_per_sample=32, sample_type=vs.FLOAT)
+            needs_conv = True
+        elif fmt_orig.sample_type == vs.INTEGER and fmt_orig.bits_per_sample > 16:
+            target_fmt = fmt_orig.replace(bits_per_sample=16, sample_type=vs.INTEGER)
+            needs_conv = True
+        else:
+            target_fmt = fmt_orig
+
+        src_work = clip.resize.Bicubic(format=target_fmt.id) if needs_conv else clip
+
+        sup_src = mv.Super(
+            src_work, blksize=blksize, overlap=overlap,
+            pad=[blksize, blksize], pel=pel,
+        )
+        bwd = mv.Analyse(sup_src, delta=1)    # positive delta = backward
+        fwd = mv.Analyse(sup_src, delta=-1)   # negative delta = forward
+
+        interp = to_cpu(mv.FlowInter(src_work, sup_src, [bwd, fwd], time=50))
+
+    elif backend is not None:
+        # --- MVTools-sf first, MVTools2 as fallback.
+        # Reached either because MVUtensils is missing, or because
+        # prefer_sf routed an explicit "mvtools-sf" request here.
+        if backend == 'mvsf':
+            mv = core.mvsf
+            target_fmt = fmt_orig.replace(bits_per_sample=32, sample_type=vs.FLOAT)
+            src_work   = clip.resize.Bicubic(format=target_fmt.id)
+            needs_conv = True
+        else:
+            mv = core.mv
+            if fmt_orig.bits_per_sample != 8 or fmt_orig.sample_type != vs.INTEGER:
+                target_fmt = fmt_orig.replace(bits_per_sample=8, sample_type=vs.INTEGER)
+                src_work   = clip.resize.Bicubic(format=target_fmt.id)
+                needs_conv = True
+            else:
+                src_work   = clip
+                needs_conv = False
+
+        sup_src  = mv.Super(src_work, pel=pel, hpad=blksize, vpad=blksize)
+        _analyse = mv.Analyze if hasattr(mv, 'Analyze') else mv.Analyse
+        bwd      = _analyse(sup_src, isb=True,  blksize=blksize, overlap=blksize // 2)
+        fwd      = _analyse(sup_src, isb=False, blksize=blksize, overlap=blksize // 2)
+
+        interp = mv.FlowInter(src_work, sup_src, bwd, fwd, time=50)
+
+    else:
+        raise vs.Error(
+            "FramesBetween: engine=mvtools requires MVUtensils (core.mvu), "
+            "MVTools-sf (core.mvsf) or MVTools2 (core.mv) to be installed."
+        )
+
+    if needs_conv and fmt_orig.id != interp.format.id:
+        interp = interp.resize.Bicubic(
+            format=fmt_orig.id, dither_type="error_diffusion"
+        )
+    return interp
+
+def _frames_between_svp(clip: vs.VideoNode) -> vs.VideoNode:
+    if not hasattr(core, 'svp1') or not hasattr(core, 'svp2'):
+        raise vs.Error(
+            "FramesBetween: engine=svp requires the SVP plugin "
+            "(core.svp1 and core.svp2) to be installed."
+        )
+    fmt_orig   = clip.format
+    needs_conv = fmt_orig.bits_per_sample != 8 or fmt_orig.sample_type != vs.INTEGER
+    if needs_conv:
+        src8 = clip.resize.Bicubic(format=fmt_orig.replace(
+            bits_per_sample=8, sample_type=vs.INTEGER
+        ).id)
+    else:
+        src8 = clip
+
+    blksize    = 32
+    max_levels = max(1, int(math.log2(min(src8.width, src8.height) / blksize)))
+
+    super_params   = '{"pel":2,"gpu":0}'
+    analyse_params = (
+        f'{{"block":{{"w":{blksize},"h":{blksize}}},'
+        f'"main":{{"levels":{max_levels},"search":{{"type":4,"distance":-8}},'
+        f'"penalty":{{"lambda":100,"plambda":100}}}},'
+        f'"refine":[{{"search":{{"type":4,"distance":2}}}}]}}'
+    )
+    smooth_params  = '{"rate":{"num":2,"den":1,"abs":false},"algo":21,"mask":{"area":100}}'
+
+    sup     = core.svp1.Super(src8, super_params)
+    vecs    = core.svp1.Analyse(sup['clip'], sup['data'], src8, analyse_params)
+    doubled = core.svp2.SmoothFps(
+        src8, sup['clip'], sup['data'], vecs['clip'], vecs['data'], smooth_params
+    )
+    interp = doubled.std.SelectEvery(cycle=2, offsets=[1])
+    if needs_conv:
+        interp = interp.resize.Bicubic(
+            format=fmt_orig.id, dither_type="error_diffusion"
+        )
+    return interp
