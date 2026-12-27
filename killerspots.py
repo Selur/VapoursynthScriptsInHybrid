@@ -2,7 +2,7 @@ from __future__ import annotations
 from typing import Mapping, Optional
 import vapoursynth as vs
 from misc import get_mv
-from helpers import tool_function
+from helpers import neutral_chroma, tool_function
 
 # dependencies:
 # RemoveGrain (http://www.vapoursynth.com/doc/plugins/rgvs.html) or zsmooth (https://github.com/adworacz/zsmooth)
@@ -18,11 +18,16 @@ from helpers import tool_function
 # Adapted by GMJCZP
 # Requirements: MVTools, RGTools, RemoveDirt
 
-def KillerSpots(clip: vs.VideoNode, limit: int=10, advanced: bool=False, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
+def KillerSpots(clip: vs.VideoNode, limit: int=10, advanced: bool=False, lumaOnly: bool=False, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
   core = vs.core
   MV = get_mv(tools)
   # advanced: Use 'False' for best speed and original KillerSpots. Use 'True' to specify a 'limit'. Default False;
   # limit: default 10, spot removal limit (for advanced=true only)
+  # lumaOnly: the chroma is neutral during the filtering and comes from the input afterwards. Default False;
+  source = clip
+  lumaOnly = lumaOnly and clip.format.color_family == vs.YUV
+  if lumaOnly:
+    clip = neutral_chroma(clip)
   osup = MV.Super(clip=clip, pel=2, sharp=2, blksize=8, overlap=4)
   bv1  = MV.Analyse(super=osup, isb=True, delta=1, blksize=8, overlap=4, search=4)
   fv1  = MV.Analyse(super=osup, isb=False, delta=1, blksize=8, overlap=4, search=4)
@@ -34,6 +39,8 @@ def KillerSpots(clip: vs.VideoNode, limit: int=10, advanced: bool=False, tools: 
   else:
     clip = tool_function(tools, 'rg', 'Clense')(clip)
   clip = core.std.SelectEvery(clip=clip, cycle=3, offsets=1)
+  if lumaOnly:
+    clip = core.std.ShufflePlanes([clip, source], [0, 1, 2], vs.YUV)
   return clip;
 
 # From function RemoveDirt, original adaptation thanks to johnmeyer

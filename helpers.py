@@ -234,6 +234,11 @@ def resolve_range(value: Optional[Union[int, str]], name: str) -> int | None:
 
     raise ValueError(f'"{name}" must be RANGE_LIMITED, RANGE_FULL, "limited", or "full".')
 
+# The YUV clip with neutral chroma, like AviSynth's Greyscale(): the motion search on it finds more spots than on a GRAY clip.
+def neutral_chroma(clip: vs.VideoNode) -> vs.VideoNode:
+    neutral = 0.0 if clip.format.sample_type == vs.FLOAT else 1 << (clip.format.bits_per_sample - 1)
+    return core.std.ShufflePlanes([clip, core.std.BlankClip(clip, color=[0, neutral, neutral], keep=True)], [0, 1, 2], vs.YUV)
+
 def GetPlane(clip: vs.VideoNode, plane: int = 0) -> vs.VideoNode:
     """
     Extract a single plane from a clip as a GRAY clip.

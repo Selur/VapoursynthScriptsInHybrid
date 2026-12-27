@@ -4,24 +4,32 @@ from vapoursynth import core
 import vapoursynth as vs
 
 from misc import get_mv
-from helpers import expr_backend, get_expr, pick_tool, tool_function
+from helpers import expr_backend, get_expr, neutral_chroma, pick_tool, tool_function
 
-# VS port of a script by Didée http://forum.doom9.net/showthread.php?p=1402690#post1402690
-# In my experience this filter works very good as a prefilter for SMDegrain(). 
-# Filtering only luma seems to help to avoid ghost artefacts.
-def DeSpot(o: vs.VideoNode, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
+# Removes single-frame spots: median of the frame and its two motion-compensated neighbours.
+# VS port of SpotRemover by Didée http://forum.doom9.net/showthread.php?p=1402690#post1402690
+# lumaOnly: the chroma is neutral during the filtering and comes from the input afterwards.
+def SpotRemover(clip: vs.VideoNode, lumaOnly: bool = False, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
+  if clip.format is None or clip.format.color_family not in (vs.YUV, vs.GRAY):
+    raise vs.Error('SpotRemover: YUV or GRAY input with constant format required')
+  lumaOnly = lumaOnly and clip.format.color_family == vs.YUV
   MV = get_mv(tools)
+  o = neutral_chroma(clip) if lumaOnly else clip
   osup = MV.Super(o, pel=2, sharp=2, blksize=8, overlap=4)
   bv1  = MV.Analyse(osup, isb=True, delta=1, blksize=8, overlap=4, search=4)
-  fv1  = MV.Analyse(osup, isb=False,delta=1, blksize=8, overlap=4, search=4)
+  fv1  = MV.Analyse(osup, isb=False, delta=1, blksize=8, overlap=4, search=4)
   bc1  = MV.Compensate(o, osup, bv1)
   fc1  = MV.Compensate(o, osup, fv1)
+  o = core.std.Interleave([fc1, o, bc1])
+  o = tool_function(tools, 'rg', 'Clense')(o)
+  o = o.std.SelectEvery(cycle=3, offsets=1)
+  return core.std.ShufflePlanes([o, clip], [0, 1, 2], vs.YUV) if lumaOnly else o
 
-  clip = core.std.Interleave([fc1, o, bc1])
 
-  clip = tool_function(tools, 'rg', 'Clense')(clip)
-    
-  return clip.std.SelectEvery(cycle=3, offsets=1)
+# SpotRemover on all planes. In my experience this filter works very good as a prefilter for SMDegrain().
+# Filtering only luma seems to help to avoid ghost artefacts.
+def DeSpot(o: vs.VideoNode, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
+  return SpotRemover(o, tools=tools)
 
 import vapoursynth as vs
 core = vs.core
