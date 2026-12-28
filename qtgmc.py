@@ -600,6 +600,14 @@ def QTGMC(
     w = Input.width
     h = Input.height
 
+    # The input is progressive for InputType 2/3: take the field order from the _FieldBased flag (it wins over TFF), then clear it,
+    # otherwise the filters would follow the flag and ignore the reversal for mode 3
+    if InputType >= 2:
+        with Input.get_frame(0) as f:
+            if (field_based := f.props.get('_FieldBased')) in [1, 2]:
+                TFF = field_based == 2
+        Input = Input.std.SetFieldBased(value=0)
+
     # Reverse "field" dominance for progressive repair mode 3 (only difference from mode 2)
     if InputType >= 3:
         TFF = not TFF
