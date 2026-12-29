@@ -106,6 +106,8 @@ def QTGMC(
     eedi3_args: Mapping[str, Any] = {},
     opencl: bool = False,
     device: Optional[int] = None,
+    scd_thscd1: float = 400.0,
+    scd_thscd2: float = 130.0,
     tools: Optional[Mapping[str, str]] = None,
 ) -> vs.VideoNode:
     '''
@@ -358,6 +360,9 @@ def QTGMC(
         opencl: Whether to use the OpenCL version of NNEDI3 and EEDI3.
 
         device: GPU for the GPU implementations of NNEDI3, EEDI3, DFTTest and NLMeans.
+
+        scd_thscd1, scd_thscd2: Thresholds of the scene detection for the TR0 smoothing with tools['scd'] 'mv' (ThSCD1 and ThSCD2 belong to the
+            motion compensation).
     '''
     if not isinstance(Input, vs.VideoNode):
         raise vs.Error('QTGMC: this is not a clip')
@@ -657,9 +662,9 @@ def QTGMC(
     # Create linear weightings of neighbors first                                                  -2    -1    0     1     2
     if not isinstance(srchClip, vs.VideoNode):
         if TR0 > 0:
-            ts1 = AverageFrames(bobbed, weights=[1] * 3, scenechange=28 / 255, planes=CMplanes, tools=tools)  # 0.00  0.33  0.33  0.33  0.00
+            ts1 = AverageFrames(bobbed, weights=[1] * 3, scenechange=28 / 255, planes=CMplanes, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools)  # 0.00  0.33  0.33  0.33  0.00
         if TR0 > 1:
-            ts2 = AverageFrames(bobbed, weights=[1] * 5, scenechange=28 / 255, planes=CMplanes, tools=tools)  # 0.20  0.20  0.20  0.20  0.20
+            ts2 = AverageFrames(bobbed, weights=[1] * 5, scenechange=28 / 255, planes=CMplanes, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools)  # 0.20  0.20  0.20  0.20  0.20
 
     # Combine linear weightings to give binomial weightings - TR0=0: (1), TR0=1: (1:2:1), TR0=2: (1:4:6:4:1)
     if isinstance(srchClip, vs.VideoNode):
@@ -926,7 +931,7 @@ def QTGMC(
         else:
             edi = edi1
     else:
-        inputTypeBlend = QTGMC_MotionMask(MV, srchClip, bVec1, 1, ProgSADMask, innerClip, tools=tools)
+        inputTypeBlend = QTGMC_MotionMask(srchClip, bVec1, 1, ProgSADMask, innerClip, tools=tools)
         edi = core.std.MaskedMerge(innerClip, edi1, inputTypeBlend, planes=0)
 
     # Get the max/min value for each pixel over neighboring motion-compensated frames - used for temporal sharpness limiting
@@ -1176,7 +1181,7 @@ def QTGMC(
     elif SBlurLimit <= 0:
         sblurred = sblur
     else:
-        sbMotionMask = QTGMC_MotionMask(MV, srchClip, bVec1, 0, SBlurLimit, addNoise2, tools=tools)
+        sbMotionMask = QTGMC_MotionMask(srchClip, bVec1, 0, SBlurLimit, addNoise2, tools=tools)
         sblurred = core.std.MaskedMerge(addNoise2, sblur, sbMotionMask)
 
     # Show the noise instead of the picture; frame rate and crop below apply to both
@@ -1274,12 +1279,13 @@ def QTGMC_Interpolate(
     return core.std.ShufflePlanes([interp, interpuv], planes=[0, 1, 2], colorfamily=Input.format.color_family)
 
 
-def QTGMC_MotionMask(MV: Any, SrchClip: vs.VideoNode, Vectors: vs.VideoNode, Kind: int, Ml: float, Like: vs.VideoNode,
+def QTGMC_MotionMask(SrchClip: vs.VideoNode, Vectors: vs.VideoNode, Kind: int, Ml: float, Like: vs.VideoNode,
                      tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
     '''
     Motion mask (Kind 0 = vector length, 1 = SAD) in the bit depth of Like, ready for MaskedMerge. The mask comes in the depth of the
     motion search (8 bit with FastMA), and mvtools only builds it at 8 bit
     '''
+    MV = get_mv(tools)
     bits = Like.format.bits_per_sample
     srchBits = SrchClip.format.bits_per_sample
     if not MV.use_mvu and srchBits > 8:

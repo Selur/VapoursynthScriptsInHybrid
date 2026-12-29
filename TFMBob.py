@@ -13,7 +13,10 @@ def TFMBobN(clip: vs.VideoNode,
             MI: int = 80,
             chroma: bool=False,
             openCL: bool = False,
+            scd_thscd1: float = 400.0,
+            scd_thscd2: float = 130.0,
             tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
+  # scd_thscd1 and scd_thscd2 only matter for TFMBobQ
   field = clip.get_frame(0).props['_FieldBased']
   # openCL only reorders the search - NNEDI3 takes whichever implementation is loaded.
   n = NNEDI3(clip, field=field + 1, nns=4, gpu=openCL, tools=tools)
@@ -31,10 +34,12 @@ def TFMBobQ(clip: vs.VideoNode,
             MI: int = 80,
             chroma: bool=False,
             openCL: bool = False,
+            scd_thscd1: float = 400.0,
+            scd_thscd2: float = 130.0,
             tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
   import qtgmc
   field = clip.get_frame(0).props['_FieldBased']
-  q = qtgmc.QTGMC(Input=clip, Preset="Fast", TFF=(field == 2), opencl=openCL, tools=tools) 
+  q = qtgmc.QTGMC(Input=clip, Preset="Fast", TFF=(field == 2), opencl=openCL, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools)
   if field == 1:
     field = 0
   else:
