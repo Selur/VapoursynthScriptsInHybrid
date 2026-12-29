@@ -15,7 +15,7 @@ flowchart TD
   T -- no --> CU{"cuda is False?"}
   CU -- no --> G["First that can do the call: vszipcu, dfttest2, vsfeel, neo_fft, dfttest"]
   CU -- yes --> P["First that can do the call: neo_fft, dfttest"]
-  USE --> R["Run it, on GPU device_id if given"]
+  USE --> R["Run it; vszipcu and dfttest2 on GPU device_id if given"]
   G --> R
   P --> R
   R --> OUT(["output"])

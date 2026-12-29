@@ -2,7 +2,7 @@
 
 Covers: `qtgmc.QTGMC`, `qtgmc.QTGMC_Interpolate`, `qtgmc.QTGMC_KeepOnlyBobShimmerFixes`, `qtgmc.QTGMC_Generate2ndFieldNoise`, `qtgmc.QTGMC_MakeLossless`, `qtgmc.QTGMC_ApplySourceMatch`
 
-Tool families: `dfttest`, `eedi3`, `expr`, `fft3d`, `grain`, `median`, `mv`, `nlmeans`, `nnedi3`, `rg`
+Tool families: `dfttest`, `eedi3`, `expr`, `fft3d`, `grain`, `median`, `mv`, `nlmeans`, `nnedi3`, `rg`, `scd`
 
 `Preset`, `NoisePreset`, `MatchPreset` and `Tuning` only choose defaults for the parameters named in the charts.
 
@@ -36,7 +36,7 @@ flowchart TD
   B0 --> BB["bobbed"]
   B1 --> BB
   B2 --> BB
-  BB --> T0["Binomial smoothing over TR0 frames removes the bob shimmer"]
+  BB --> T0["Binomial smoothing over TR0 frames removes the bob shimmer, not across scene changes (scd)"]
   T0 --> R0{"Rep0 > 0?"}
   R0 -- yes --> K0["QTGMC_KeepOnlyBobShimmerFixes against bobbed"]
   R0 -- no --> PP{"SrchClipPP"}

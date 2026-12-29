@@ -1,7 +1,7 @@
 {
-  "BM3D": "dd703b1c1e7b0dc8",
+  "BM3D": "2dd70b6d054ccd66",
   "BlindDeHalo3": "6a45c9597143c235",
-  "DFTTest": "90c40082955a3491",
+  "DFTTest": "d30258b5e7d72b3e",
   "Deblock_QED": "8b149f9d864ea07f",
   "FineDehalo": "eecc5caa6144922b",
   "FineSharp": "a666c175fa7bd4f5",
@@ -14,7 +14,7 @@
   "LSFmod": "3df0f21fb126bb30",
   "MCTemporalDenoise": "7662b88fc68e3c48",
   "Overlay": "3dfb82d0239abfa8",
-  "QTGMC": "f22fa9aa7ec37363",
+  "QTGMC": "524a225b0c6772ed",
   "RGBColor": "335d505e4372dffc",
   "RemoveDirt": "c86e8ff333f3ad31",
   "SMDegrain": "4ba25d6705f27382",

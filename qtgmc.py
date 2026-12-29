@@ -8,7 +8,7 @@ from functools import partial
 from typing import Any, Mapping, Optional, Sequence, Union, TypeVar
 
 from helpers import Depth, scale_value, DitherLumaRebuild, KNLMeansCL, NLMeans, DFTTest, NNEDI3 as _NNEDI3, EEDI3 as _EEDI3, get_expr, get_rg, tool_function, zsmooth_namespace
-from misc import get_mv, mt_clamp
+from misc import AverageFrames, get_mv, mt_clamp
 
 
 
@@ -657,9 +657,9 @@ def QTGMC(
     # Create linear weightings of neighbors first                                                  -2    -1    0     1     2
     if not isinstance(srchClip, vs.VideoNode):
         if TR0 > 0:
-            ts1 = core.std.AverageFrames(bobbed, weights=[1] * 3, scenechange=28 / 255, planes=CMplanes)  # 0.00  0.33  0.33  0.33  0.00
+            ts1 = AverageFrames(bobbed, weights=[1] * 3, scenechange=28 / 255, planes=CMplanes, tools=tools)  # 0.00  0.33  0.33  0.33  0.00
         if TR0 > 1:
-            ts2 = core.std.AverageFrames(bobbed, weights=[1] * 5, scenechange=28 / 255, planes=CMplanes)  # 0.20  0.20  0.20  0.20  0.20
+            ts2 = AverageFrames(bobbed, weights=[1] * 5, scenechange=28 / 255, planes=CMplanes, tools=tools)  # 0.20  0.20  0.20  0.20  0.20
 
     # Combine linear weightings to give binomial weightings - TR0=0: (1), TR0=1: (1:2:1), TR0=2: (1:4:6:4:1)
     if isinstance(srchClip, vs.VideoNode):
@@ -685,7 +685,10 @@ def QTGMC(
     # a slight change in an edge from frame to frame will give a high SAD due to the higher contrast of edges
     if not isinstance(srchClip, vs.VideoNode):
         if SrchClipPP == 1:
-            spatialBlur = repair0.resize.Bilinear(w // 2, h // 2).std.Convolution(matrix=matrix, planes=CMplanes).resize.Bilinear(w, h)
+            # Half size, rounded down to what the chroma subsampling allows
+            halfW = (w // 2) >> clip.format.subsampling_w << clip.format.subsampling_w
+            halfH = (h // 2) >> clip.format.subsampling_h << clip.format.subsampling_h
+            spatialBlur = repair0.resize.Bilinear(halfW, halfH).std.Convolution(matrix=matrix, planes=CMplanes).resize.Bilinear(w, h)
         elif SrchClipPP >= 2:
             spatialBlur = Gauss(repair0.std.Convolution(matrix=matrix, planes=CMplanes), p=2.35)
             spatialBlur = core.std.Merge(spatialBlur, repair0, weight=0.1 if ChromaMotion or is_gray else [0.1, 0])
@@ -923,7 +926,7 @@ def QTGMC(
         else:
             edi = edi1
     else:
-        inputTypeBlend = MV.Mask(srchClip, bVec1, kind=1, ml=ProgSADMask)
+        inputTypeBlend = QTGMC_MotionMask(MV, srchClip, bVec1, 1, ProgSADMask, innerClip, tools=tools)
         edi = core.std.MaskedMerge(innerClip, edi1, inputTypeBlend, planes=0)
 
     # Get the max/min value for each pixel over neighboring motion-compensated frames - used for temporal sharpness limiting
@@ -1005,6 +1008,7 @@ def QTGMC(
             eedi3_args,
             opencl,
             device,
+            dict(blksize=BlockSize, overlap=Overlap, recalculate=refine_grids),
         tools=tools)
 
     # Lossless=2 - after preparing an interpolated, de-shimmered clip, restore the original source fields into it and clean up any artefacts
@@ -1172,7 +1176,7 @@ def QTGMC(
     elif SBlurLimit <= 0:
         sblurred = sblur
     else:
-        sbMotionMask = MV.Mask(srchClip, bVec1, kind=0, ml=SBlurLimit)
+        sbMotionMask = QTGMC_MotionMask(MV, srchClip, bVec1, 0, SBlurLimit, addNoise2, tools=tools)
         sblurred = core.std.MaskedMerge(addNoise2, sblur, sbMotionMask)
 
     # Show the noise instead of the picture; frame rate and crop below apply to both
@@ -1268,6 +1272,27 @@ def QTGMC_Interpolate(
         return interp
 
     return core.std.ShufflePlanes([interp, interpuv], planes=[0, 1, 2], colorfamily=Input.format.color_family)
+
+
+def QTGMC_MotionMask(MV: Any, SrchClip: vs.VideoNode, Vectors: vs.VideoNode, Kind: int, Ml: float, Like: vs.VideoNode,
+                     tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
+    '''
+    Motion mask (Kind 0 = vector length, 1 = SAD) in the bit depth of Like, ready for MaskedMerge. The mask comes in the depth of the
+    motion search (8 bit with FastMA), and mvtools only builds it at 8 bit
+    '''
+    bits = Like.format.bits_per_sample
+    srchBits = SrchClip.format.bits_per_sample
+    if not MV.use_mvu and srchBits > 8:
+        SrchClip = Depth(SrchClip, 8, dither_type='none')
+        # mvtools reads the SAD of the vectors on the 8-bit scale then
+        if Kind == 1:
+            Ml *= 1 << (srchBits - 8)
+    mask = MV.Mask(SrchClip, Vectors, kind=Kind, ml=Ml)
+    maskBits = mask.format.bits_per_sample
+    if maskBits == bits:
+        return mask
+    expr = f'x {(1 << bits) - 1} * {(1 << maskBits) - 1} /'
+    return get_expr(tools)(mask, expr=expr, format=mask.format.replace(bits_per_sample=bits).id)
 
 
 def QTGMC_KeepOnlyBobShimmerFixes(Input: vs.VideoNode, Ref: vs.VideoNode, Rep: int = 1, Chroma: bool = True, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
@@ -1453,12 +1478,15 @@ def QTGMC_ApplySourceMatch(
     eedi3_args: Mapping[str, Any] = {},
     opencl: bool = False,
     device: Optional[int] = None,
+    SuperGrid: Optional[Mapping[str, Any]] = None,
     tools: Optional[Mapping[str, str]] = None,
 ) -> vs.VideoNode:
     '''
     Source-match, a three stage process that takes the difference between deinterlaced input and the original interlaced source, to shift the input more towards
-    the source without introducing shimmer. All other arguments defined in main script
+    the source without introducing shimmer. SuperGrid is the blksize/overlap/recalculate the vectors were searched with, the supers here need the same
+    padding. All other arguments defined in main script
     '''
+    super_args = dict(pel=SubPel, sharp=SubPelInterp, levels=1, hpad=hpad, vpad=vpad, **(SuperGrid or dict(blksize=8, overlap=0)))
 
     # Basic source-match. Find difference between source clip & equivalent fields in interpolated/smoothed clip (called the "error" in formula below). Ideally
     # there should be no difference, we want the fields in the output to be as close as possible to the source whilst remaining shimmer-free. So adjust the
@@ -1496,7 +1524,7 @@ def QTGMC_ApplySourceMatch(
             device=device,
         tools=tools)
         if MatchTR1 > 0:
-            match1Super = MV.Super(match1Edi, pel=SubPel, sharp=SubPelInterp, levels=1, hpad=hpad, vpad=vpad, blksize=8, overlap=0)
+            match1Super = MV.Super(match1Edi, **super_args)
             match1Degrain1 = MV.Degrain1(match1Edi, match1Super, bVec1, fVec1, thsad=ThSAD1, thscd1=ThSCD1, thscd2=ThSCD2)
         if MatchTR1 > 1:
             match1Degrain2 = MV.Degrain1(match1Edi, match1Super, bVec2, fVec2, thsad=ThSAD1, thscd1=ThSCD1, thscd2=ThSCD2)
@@ -1543,7 +1571,7 @@ def QTGMC_ApplySourceMatch(
             device=device,
         tools=tools)
         if MatchTR2 > 0:
-            match2Super = MV.Super(match2Edi, pel=SubPel, sharp=SubPelInterp, levels=1, hpad=hpad, vpad=vpad, blksize=8, overlap=0)
+            match2Super = MV.Super(match2Edi, **super_args)
             match2Degrain1 = MV.Degrain1(match2Edi, match2Super, bVec1, fVec1, thsad=ThSAD1, thscd1=ThSCD1, thscd2=ThSCD2)
         if MatchTR2 > 1:
             match2Degrain2 = MV.Degrain1(match2Edi, match2Super, bVec2, fVec2, thsad=ThSAD1, thscd1=ThSCD1, thscd2=ThSCD2)
@@ -1564,7 +1592,7 @@ def QTGMC_ApplySourceMatch(
         match3Update = EXPR([match2Edi, match2], expr=f'x {errorAdjust2 + 1} * y {errorAdjust2} * -')
     if SourceMatch > 2:
         if MatchTR2 > 0:
-            match3Super = MV.Super(match3Update, pel=SubPel, sharp=SubPelInterp, levels=1, hpad=hpad, vpad=vpad, blksize=8, overlap=0)
+            match3Super = MV.Super(match3Update, **super_args)
             match3Degrain1 = MV.Degrain1(match3Update, match3Super, bVec1, fVec1, thsad=ThSAD1, thscd1=ThSCD1, thscd2=ThSCD2)
         if MatchTR2 > 1:
             match3Degrain2 = MV.Degrain1(match3Update, match3Super, bVec2, fVec2, thsad=ThSAD1, thscd1=ThSCD1, thscd2=ThSCD2)

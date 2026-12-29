@@ -553,7 +553,7 @@ def AverageFrames(
 
     if scenechange:
         clip = SCDetect(clip, threshold=scenechange, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools)
-    return clip.std.AverageFrames(weights=weights, scenechange=scenechange, planes=planes)
+    return clip.std.AverageFrames(weights=weights, scenechange=bool(scenechange), planes=planes)
 
 # convert i.e. 1080p50 to 1080i25; prefilter: BBC WHP 315 vertical-temporal lowpass (interlace plugin only)
 def Interlace(clip: vs.VideoNode, tff: bool=True, prefilter: bool=True,
