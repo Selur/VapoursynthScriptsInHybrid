@@ -2655,10 +2655,12 @@ def main(argv: List[str]) -> int:
                                emit=lambda r: _emit({'type': 'check', 'result': r}))
         if request.get('guard'):
             original_index = int(request.get('guardOutput', 1))
-            if original_index in outputs:
+            result_index = int(request.get('guardResult', index))
+            if original_index in outputs and result_index in outputs:
                 original = getattr(outputs[original_index], 'clip', outputs[original_index])
-                guard_frames = frames or sample_frames(node, 30)
-                _emit({'type': 'guard', 'guard': quality_guard(node, original, guard_frames, request.get('metricsCrop'))})
+                compared = getattr(outputs[result_index], 'clip', outputs[result_index])
+                guard_frames = _scaled(frames or sample_frames(node, 30), node.num_frames, compared.num_frames)
+                _emit({'type': 'guard', 'guard': quality_guard(compared, original, guard_frames, request.get('metricsCrop'))})
             else:
                 _emit({'type': 'guard', 'guard': {'status': 'skipped', 'reason': 'the script sets no output %d' % original_index}})
         if request.get('metrics'):
