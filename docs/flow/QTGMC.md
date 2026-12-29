@@ -10,7 +10,7 @@ Tool families: `dfttest`, `eedi3`, `expr`, `fft3d`, `grain`, `median`, `mv`, `nl
 
 ```mermaid
 flowchart TD
-  IN(["Input"]) --> PAD["Border: pad 4 lines at top and bottom"]
+  IN(["Input"]) --> PAD["Border: pad 4 lines at top and bottom, each field on its own"]
   PAD --> MA["1. Motion analysis: search clip and vectors"]
   PAD --> NO["2. Noise processing, if NoiseProcess > 0"]
   MA --> NO

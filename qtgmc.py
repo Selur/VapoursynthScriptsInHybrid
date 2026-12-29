@@ -367,6 +367,9 @@ def QTGMC(
     if not isinstance(Input, vs.VideoNode):
         raise vs.Error('QTGMC: this is not a clip')
 
+    if Input.format.sample_type != vs.INTEGER:
+        raise vs.Error('QTGMC: only integer formats are supported')
+
     if EdiExt is not None:
         if not isinstance(EdiExt, vs.VideoNode):
             raise vs.Error('QTGMC: EdiExt is not a clip')
@@ -374,12 +377,17 @@ def QTGMC(
         if EdiExt.format.id != Input.format.id:
             raise vs.Error('QTGMC: EdiExt must have the same format as input')
 
-    if InputType != 1 and TFF is None:
+    if InputType != 1:
         with Input.get_frame(0) as f:
-            if (field_based := f.props.get('_FieldBased')) not in [1, 2]:
+            field_based = f.props.get('_FieldBased')
+        if field_based not in [1, 2]:
+            if TFF is None:
                 raise vs.Error('QTGMC: TFF was not specified and field order could not be determined from frame properties')
-
-        TFF = field_based == 2
+            # The interpolators read the flag, so an interlaced clip without it gets it from TFF
+            if InputType == 0:
+                Input = Input.std.SetFieldBased(value=2 if TFF else 1)
+        elif TFF is None:
+            TFF = field_based == 2
 
     is_gray = Input.format.color_family == vs.GRAY
 
@@ -609,12 +617,13 @@ def QTGMC(
     w = Input.width
     h = Input.height
 
-    # The input is progressive for InputType 2/3: take the field order from the _FieldBased flag (it wins over TFF), then clear it,
-    # otherwise the filters would follow the flag and ignore the reversal for mode 3
+    # The input is progressive for InputType 1 to 3: clear the _FieldBased flag, otherwise the filters would follow it (resizing per field,
+    # ignoring the reversal for mode 3). Modes 2/3 take the field order from the flag first (it wins over TFF)
     if InputType >= 2:
         with Input.get_frame(0) as f:
             if (field_based := f.props.get('_FieldBased')) in [1, 2]:
                 TFF = field_based == 2
+    if InputType >= 1:
         Input = Input.std.SetFieldBased(value=0)
 
     # Reverse "field" dominance for progressive repair mode 3 (only difference from mode 2)
@@ -624,7 +633,14 @@ def QTGMC(
     # Pad vertically during processing (to prevent artefacts at top & bottom edges)
     if Border:
         h += 8
-        clip = Input.resize.Point(w, h, src_top=-4, src_height=h)
+        if InputType == 1:
+            clip = Input.resize.Point(w, h, src_top=-4, src_height=h)
+        else:
+            # Each field is padded on its own, so the mirrored lines stay in their field
+            fields = Input.std.SeparateFields(tff=TFF).resize.Point(w, h // 2, src_top=-2, src_height=h // 2)
+            clip = Weave(fields, tff=TFF)
+            if InputType >= 2:
+                clip = clip.std.SetFieldBased(value=0)
     else:
         clip = Input
 
