@@ -823,7 +823,11 @@ def NNEDI3(clip: vs.VideoNode, gpu: Optional[bool] = None, device: Optional[int]
         # so that is expressed by leaving the argument out.
         if deviceArg is not None and device is not None and device >= 0:
             args[deviceArg] = device
-        return getattr(getattr(core, namespace), function)(clip, **args)
+        result = getattr(getattr(core, namespace), function)(clip, **args)
+        # znedi3 clips 9 to 15 bit output at 65535 instead of the peak of the format
+        if namespace == 'znedi3' and clip.format.sample_type == vs.INTEGER and 8 < clip.format.bits_per_sample < 16:
+            result = result.std.Limiter(planes=args.get('planes'))
+        return result
     raise vs.Error('NNEDI3: no usable implementation loaded '
                    '(looked for %s)' % ', '.join(order))
 

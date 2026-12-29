@@ -569,7 +569,11 @@ def QTGMC(
     if totalRestore <= 0:
         StabilizeNoise = False
     noiseTD = [1, 3, 5][NoiseTR]
-    noiseCentre = scale_value(128.5, 8, bits) if Denoiser in ['fft3df', 'fft3dfilter'] else neutral
+    useFft3d = Denoiser not in ['bm3d', 'dfttest', 'knlm', 'knlmeanscl', 'nlm_cuda', 'nlm_ispc']
+    fft3d = tool_function(tools, 'fft3d', 'FFT3D') if useFft3d and NoiseProcess > 0 else None
+    # fft3dfilter truncates (its noise averages half a level above neutral) and takes sigma in levels of the clip, neo_fft does neither
+    isFft3dFilter = fft3d is not None and fft3d.name == 'FFT3DFilter'
+    noiseCentre = neutral + 0.5 if isFft3dFilter else neutral
 
     # MVTools settings
     Lambda = fallback(Lambda, (1000 if TrueMotion else 100) * BlockSize * BlockSize // 64)
@@ -847,7 +851,7 @@ def QTGMC(
             else:
                 dnWindow = NLMeans(noiseWindow, d=NoiseTR, h=Sigma, device_id=device, tools=tools)
         else:
-            dnWindow = tool_function(tools, 'fft3d', 'FFT3D')(noiseWindow, sigma=Sigma, planes=CNplanes, bt=noiseTD, ncpu=FftThreads)
+            dnWindow = fft3d(noiseWindow, sigma=scale_value(Sigma, 8, bits) if isFft3dFilter else Sigma, planes=CNplanes, bt=noiseTD, ncpu=FftThreads)
 
 
         # Rework denoised clip to match source format - various code paths here: discard the motion compensation window, discard doubled lines (from point resize)
@@ -1070,7 +1074,7 @@ def QTGMC(
         )
 
     # Add back any extracted noise, prior to final temporal smooth - this will restore detail that was removed as "noise" without restoring the noise itself
-    # Average luma of FFT3DFilter extracted noise is 128.5, so deal with that too
+    # noiseCentre is the average luma of the extracted noise
     if GrainRestore <= 0:
         addNoise1 = backBlend2
     else:
@@ -1115,7 +1119,7 @@ def QTGMC(
         lossed2 = sharpLimit2
 
     # Add back any extracted noise, after final temporal smooth. This will appear as noise/grain in the output
-    # Average luma of FFT3DFilter extracted noise is 128.5, so deal with that too
+    # noiseCentre is the average luma of the extracted noise
     if NoiseRestore <= 0:
         addNoise2 = lossed2
     else:
@@ -1336,8 +1340,8 @@ def QTGMC_KeepOnlyBobShimmerFixes(Input: vs.VideoNode, Ref: vs.VideoNode, Rep: i
         choke2 = choke2.std.Minimum(planes=planes)
 
     # Combine above areas to find those areas of difference to restore
-    expr1 = f'x {scale_value(129, 8, bits)} < x y {neutral} < {neutral} y ? ?'
-    expr2 = f'x {scale_value(127, 8, bits)} > x y {neutral} > {neutral} y ? ?'
+    expr1 = f'x {neutral + 1} < x y {neutral} < {neutral} y ? ?'
+    expr2 = f'x {neutral - 1} > x y {neutral} > {neutral} y ? ?'
     EXPR = get_expr(tools)
     restore = EXPR(
         [EXPR([diff, choke1], expr=expr1 if Chroma or is_gray else [expr1, '']), choke2], expr=expr2 if Chroma or is_gray else [expr2, '']
