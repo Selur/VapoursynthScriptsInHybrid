@@ -21,4 +21,4 @@ flowchart TD
   Z --> OUT(["One value for Gray, else three"])
 ```
 
-A hex value is accepted only if it belongs to one of the named colours. By frame size the matrix is 470bg up to 1056 x 599, 2020ncl above 1920 x 1080 and 709 in between.
+The matrices 0 (RGB) and 10 (2020cl) are an error for YUV and Gray clips. A hex value is accepted only if it belongs to one of the named colours. By frame size the matrix is 470bg up to 1056 x 599, 2020ncl above 1920 x 1080 and 709 in between.

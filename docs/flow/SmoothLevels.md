@@ -31,6 +31,8 @@ flowchart TD
   LO --> OUT(["output"])
 ```
 
+With float clips `limiter` only clips the luma.
+
 ## Strength of the change
 
 | Parameter | Effect |

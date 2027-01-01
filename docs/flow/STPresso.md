@@ -23,4 +23,4 @@ flowchart TD
   BK --> OUT(["output"])
 ```
 
-A negative `limit` or `tlimit` changes pixels by one step only, and only where the difference is large enough.
+A negative `limit` or `tlimit` changes pixels by one 8 bit step only, and only where the difference is large enough.

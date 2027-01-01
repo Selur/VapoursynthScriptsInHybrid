@@ -23,4 +23,4 @@ flowchart TD
   B --> OUT(["output"])
 ```
 
-`src_left` and `src_top` count in both cases, `src_width` and `src_height` only without `descale`. RGB clips need no matrix. A range property on the clip wins over `range_in`.
+`src_left`, `src_top`, `src_width` and `src_height` count in pixels of the clip, with `descale` in pixels of the target size; a negative width or height is an offset from the right or bottom. RGB clips need no matrix. A range property on the clip wins over `range_in`.
