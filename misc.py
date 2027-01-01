@@ -86,13 +86,15 @@ def Overlay(
 
     if mask is None:
         mask = overlay.std.BlankClip(format=overlay.format.replace(color_family=vs.GRAY, subsampling_w=0, subsampling_h=0), color=peak)
-    elif mask.format.id != overlay.format.id and mask.format.color_family != vs.GRAY:
-        mask = mask.resize.Point(format=overlay.format, range_s='full')
-    elif (mask.format.sample_type, mask.format.bits_per_sample) != (overlay.format.sample_type, overlay.format.bits_per_sample):
-        # A mask is full range whatever it is tagged with, the tag would win over range_in.
-        mask = mask.std.RemoveFrameProps(props=['_Range', '_ColorRange']).resize.Point(
-            format=mask.format.replace(sample_type=overlay.format.sample_type, bits_per_sample=overlay.format.bits_per_sample),
-            range_in_s='full', range_s='full')
+    elif mask.format.id != overlay.format.id:
+        if mask_first_plane and mask.format.color_family != vs.GRAY:
+            mask = mask.std.ShufflePlanes(planes=0, colorfamily=vs.GRAY)
+        mask_format = overlay.format if mask.format.color_family != vs.GRAY else mask.format.replace(
+            sample_type=overlay.format.sample_type, bits_per_sample=overlay.format.bits_per_sample)
+        if mask.format.id != mask_format.id:
+            # A mask is full range whatever it is tagged with, the tag would win over range_in.
+            mask = mask.std.RemoveFrameProps(props=['_Range', '_ColorRange']).resize.Point(
+                format=mask_format, range_in_s='full', range_s='full')
 
     opacity = min(max(opacity, 0.0), 1.0)
     mode = mode.lower()
@@ -186,7 +188,11 @@ def Overlay(
         raise vs.Error('Overlay: invalid mode specified')
 
     if mode != 'normal':
-        overlay = EXPR([overlay, base], expr=[expr if i in planes else '' for i in plane_range])
+        chroma_expr = expr
+        if base.format.color_family == vs.YUV and base.format.sample_type == vs.FLOAT and mode not in ('average', 'darken', 'lighten'):
+            # The formulas are for 0-1, float chroma is centred on 0.
+            chroma_expr = ' '.join(f'{token} 0.5 +' if token in ('x', 'y') else token for token in expr.split()) + ' 0.5 -'
+        overlay = EXPR([overlay, base], expr=[(chroma_expr if i else expr) if i in planes else '' for i in plane_range])
 
     # Return padded clip
     last = core.std.MaskedMerge(base, overlay, mask, planes=planes, first_plane=mask_first_plane)
@@ -248,7 +254,8 @@ def ShiftLinesHorizontally(clip: vs.VideoNode, shift: int, ymin: int, ymax: int)
 
     # Create shifted version of just the target lines
     mid = clip.std.CropAbs(width=width, height=ymax-ymin+1, left=0, top=ymin)
-    black = core.std.BlankClip(mid, width=abs(shift), height=mid.height, color=[0, 128, 128])
+    neutral = 0.0 if clip.format.sample_type == vs.FLOAT else 1 << (clip.format.bits_per_sample - 1)
+    black = core.std.BlankClip(mid, width=abs(shift), height=mid.height, color=[0, neutral, neutral])
     
     if shift > 0:
         shifted_mid = core.std.StackHorizontal([black, mid.std.CropRel(right=shift)])
@@ -505,26 +512,30 @@ def AddVerticalLines(clip: vs.VideoNode, interval_ms: int = 10, color: float = 1
     fps = clip.fps_num / clip.fps_den
     pixels_per_interval = max(1, int(width * interval_ms / (1000 / fps)))
 
-    # start with a blank clip of the same size as clip
-    lines_clip = core.std.BlankClip(
-        clip=clip,
-        color=0.0,
-        width=width,
-        height=height
-    )
+    # start with a blank gray clip of the same size and depth as clip
+    fmt = clip.format
+    gray = fmt.replace(color_family=vs.GRAY, subsampling_w=0, subsampling_h=0)
+    level = color if fmt.sample_type == vs.FLOAT else round(color * ((1 << fmt.bits_per_sample) - 1))
+    lines_clip = core.std.BlankClip(clip=clip, format=gray, color=0)
 
     for x in range(0, width, pixels_per_interval):
         # create a single-pixel-wide vertical line
-        line = core.std.BlankClip(clip=clip, color=color, width=1, height=height)
+        line = core.std.BlankClip(clip=lines_clip, color=level, width=1, height=height)
         # shift it into position
         left = x
         right = width - x - 1
         line = core.std.AddBorders(line, left=left, right=right, top=0, bottom=0)
         # overlay this line on lines_clip
-        lines_clip = core.std.MergeDiff(lines_clip, line)
+        lines_clip = core.std.Expr([lines_clip, line], 'x y +')
 
-    # overlay the vertical lines on the original clip
-    return core.std.MergeDiff(clip, lines_clip)
+    # overlay the vertical lines on the original clip: luma, GRAY or every RGB plane
+    planes = [core.std.Expr([core.std.ShufflePlanes(clip, p, vs.GRAY), lines_clip], 'x y +')
+              for p in range(3 if fmt.color_family == vs.RGB else 1)]
+    if fmt.color_family == vs.GRAY:
+        return planes[0]
+    if fmt.color_family == vs.YUV:
+        return core.std.ShufflePlanes([planes[0], clip], [0, 1, 2], vs.YUV)
+    return core.std.ShufflePlanes(planes, [0, 0, 0], vs.RGB)
     
 def DelayAudio(audio_clip: vs.AudioNode, delay_ms: float) -> vs.AudioNode:
     """
@@ -565,7 +576,8 @@ def Interlace(clip: vs.VideoNode, tff: bool=True, prefilter: bool=True,
     return core.interlace.Interlace(clip=clip, tff=tff, filter=prefilter)
   if prefilter and not hasattr(core, 'interlace'):
     warnings.warn('Interlace: the prefilter needs the interlace plugin, weaving without it')
-  clip = core.std.SeparateFields(clip=clip, tff=tff)
+  # the input is progressive, a field order tag would win over tff
+  clip = core.std.SeparateFields(clip=core.std.SetFieldBased(clip, 0), tff=tff)
   # first field from frame 2n, second field from frame 2n+1
   clip = core.std.SelectEvery(clip=clip, cycle=4, offsets=[0, 3])
   clip = core.std.DoubleWeave(clip=clip, tff=tff)
@@ -1668,7 +1680,7 @@ class MotionVectors:
         self._no_depan('DepanEstimate')
         ns = core.mvu if self.use_mvu else core.mv
         return ns.DepanEstimate(clip, trust=trust, winx=winx, winy=winy, wleft=wleft, wtop=wtop, dxmax=dxmax, dymax=dymax,
-                                 zoommax=(zoommax or 1.0) if self.use_mvu else zoommax, stab=stab, pixaspect=pixaspect,
+                                 zoommax=zoommax or 1.0, stab=stab, pixaspect=pixaspect,
                                  info=info, show=show, fields=fields, tff=bool(tff) if self.use_mvu else tff)
 
     def DepanAnalyse(self, clip: vs.VideoNode, vectors: vs.VideoNode, mask: Optional[vs.VideoNode] = None, zoom: bool = True, rot: bool = True,
@@ -1742,6 +1754,8 @@ def FramesBetween(clip: vs.VideoNode, engine: str = 'mvtools', pel: int = 2, blk
     engine:  "mvtools" (MVUtensils, MVTools-sf, MVTools; mvgpu when tools name it), "mvtools-sf" (MVTools-sf first) or "svp".
     pel, blksize: motion search of the mvtools engines.
     '''
+    if clip.num_frames < 2:
+        return clip
     pairs = core.std.Interleave([clip[0] + clip[:-1], clip[1:] + clip[-1]])
     engine = engine.lower().strip()
     if engine == 'svp':
@@ -1842,11 +1856,14 @@ def _frames_between_svp(clip: vs.VideoNode) -> vs.VideoNode:
             "(core.svp1 and core.svp2) to be installed."
         )
     fmt_orig   = clip.format
-    needs_conv = fmt_orig.bits_per_sample != 8 or fmt_orig.sample_type != vs.INTEGER
+    # SVP takes YUV420P8 and YUV444P8 only
+    if fmt_orig.color_family == vs.RGB:
+        raise vs.Error("FramesBetween: engine=svp takes YUV and GRAY only.")
+    half       = (fmt_orig.subsampling_w, fmt_orig.subsampling_h) == (1, 1) or fmt_orig.color_family == vs.GRAY
+    fmt_svp    = vs.YUV420P8 if half else vs.YUV444P8
+    needs_conv = fmt_orig.id != fmt_svp
     if needs_conv:
-        src8 = clip.resize.Bicubic(format=fmt_orig.replace(
-            bits_per_sample=8, sample_type=vs.INTEGER
-        ).id)
+        src8 = clip.resize.Bicubic(format=fmt_svp)
     else:
         src8 = clip
 

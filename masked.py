@@ -4,11 +4,21 @@ from math import sqrt, cos, radians
 
 from typing import Union, List, Mapping, Optional, Sequence
 import misc
-from helpers import GetPlane, Depth, BoxFilter, get_expr, get_rg, pick_tool, tool_function, get_tcanny, tcanny_plugin
+from helpers import GetPlane, Depth, get_expr, get_rg, pick_tool, tool_function, get_tcanny, tcanny_plugin
+from gaussblur import GaussBlur
 
 core = vs.core
 
 # collection of Mask filters.
+
+def _full_range(clip: vs.VideoNode) -> vs.VideoNode:
+    '''The clip tagged as full range, as a mask is; the tag of its source would win over range_in in a conversion.'''
+    prop_name = '_Range' if core.core_version.release_major >= 74 else '_ColorRange'
+    return core.std.SetFrameProps(clip, **{prop_name: int(vs.RANGE_FULL)})
+
+def _mask_end(clip: vs.VideoNode) -> str:
+    '''Expr tail that limits a float mask to 1, as the format does for integer masks.'''
+    return ' 1 min' if clip.format.sample_type == vs.FLOAT else ''
 
 # Use retinex to greatly improve the accuracy of the edge detection in dark scenes.
 # draft=True is a lot faster, albeit less accurate
@@ -23,7 +33,11 @@ def retinex_edgemask(src: vs.VideoNode, sigma: int = 1, draft: bool = False, too
     EXPR = get_expr(tools)
     max_value = 1.0 if src.format.sample_type == vs.FLOAT else (1 << src.format.bits_per_sample) - 1
     if draft:
-        ret = EXPR(luma, 'x 65535 / sqrt 65535 *')
+        ret = EXPR(luma, f'x {max_value} / sqrt {max_value} *')
+    elif src.format.sample_type == vs.FLOAT:
+        # MSRCP takes 8-16 bit integer only
+        ret = core.retinex.MSRCP(Depth(_full_range(luma), 16, range=1), sigma=[50, 200, 350], upper_thr=0.005)
+        ret = Depth(_full_range(ret), src.format.bits_per_sample, range=1)
     else:
         ret = core.retinex.MSRCP(luma, sigma=[50, 200, 350], upper_thr=0.005)
     k = kirsch(luma, tools=tools)
@@ -61,7 +75,7 @@ def clahe_edgemask(src: vs.VideoNode, tcanny_sigma: float = 1.0, clahe_limit: in
     expr = 'x y z a max max max b + 65535 min'
     expr_brz = f'x y z a max max max b + {brz} > 65535 0 ?'
     mask = EXPR([k1, k2, k3, k4, tc], expr_brz if brz > 0 else expr)
-    return Depth(mask, src.format.bits_per_sample, dither_type='none', range_in='full', range='full')
+    return Depth(_full_range(mask), src.format.bits_per_sample, dither_type='none', range_in='full', range='full')
 
 # Kirsch edge detection. This uses 8 directions, so it's slower but better than Sobel (4 directions).
 # more information: https://ddl.kageru.moe/konOJ.pdf
@@ -71,7 +85,7 @@ def kirsch(src: vs.VideoNode, tools: Optional[Mapping[str, str]] = None) -> vs.V
     weights = [w[-i:] + w[:-i] for i in range(4)]
     c = [src.std.Convolution((w[:4]+[0]+w[4:]), saturate=False) for w in weights]
     EXPR = get_expr(tools)
-    return EXPR(c, 'x y max z max a max')
+    return EXPR(c, 'x y max z max a max' + _mask_end(src))
 
 
 # should behave similar to std.Sobel() but faster since it has no additional high-/lowpass or gain.
@@ -81,18 +95,19 @@ def fast_sobel(src: vs.VideoNode, tools: Optional[Mapping[str, str]] = None) -> 
     sx = src.std.Convolution([-1, -2, -1, 0, 0, 0, 1, 2, 1], saturate=False)
     sy = src.std.Convolution([-1, 0, 1, -2, 0, 2, -1, 0, 1], saturate=False)
     EXPR = get_expr(tools)
-    return EXPR([sx, sy], 'x y max')
+    return EXPR([sx, sy], 'x y max' + _mask_end(src))
 
 
 # a weird kind of edgemask that draws around the edges. probably needs more tweaking/testing
 # maybe useful for edge cleaning?
 # from https://blog.kageru.moe/legacy/edgemasks.html
 def bloated_edgemask(src: vs.VideoNode) -> vs.VideoNode:
-    return src.std.Convolution(matrix=[1,  2,  4,  2, 1,
+    mask = src.std.Convolution(matrix=[1,  2,  4,  2, 1,
                                        2, -3, -6, -3, 2,
                                        4, -6,  0, -6, 4,
                                        2, -3, -6, -3, 2,
                                        1,  2,  4,  2, 1], saturate=False)
+    return core.std.Expr(mask, 'x' + _mask_end(src)) if src.format.sample_type == vs.FLOAT else mask
 
 # https://github.com/DeadNews/dnfunc/blob/f5d22057e424fb3b8bd80d1aadd0c2ed2b7e71d5/dnfunc.py#L1212                                                                              
 def kirsch2(clip_y: vs.VideoNode, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
@@ -107,36 +122,33 @@ def kirsch2(clip_y: vs.VideoNode, tools: Optional[Mapping[str, str]] = None) -> 
     EXPR = get_expr(tools)
     return EXPR(
         [n, nw, w, sw, s, se, e, ne],
-        ["x y max z max a max b max c max d max e max"],
+        ["x y max z max a max b max c max d max e max" + _mask_end(clip_y)],
     )
 # from https://github.com/theChaosCoder/lostfunc/blob/master/lostfunc.py -> mfToon2/MfTurd
 def scale8(x: int, newmax: int) -> int:
         return x * newmax // 0xFF
 
 
+def _edge_thresholds(edges: vs.VideoNode, low: int, high: int, tools: Optional[Mapping[str, str]]) -> vs.VideoNode:
+    '''mt_edge's thresholds (8-bit scale) on the first plane; the others are copied.'''
+    if edges.format.sample_type == vs.FLOAT:
+        maxvalue, low, high = 1.0, low / 255, high / 255
+    else:
+        maxvalue = (1 << edges.format.bits_per_sample) - 1
+        low, high = scale8(low, maxvalue), scale8(high, maxvalue)
+    expr = f'x {high} >= {maxvalue} x {low} <= 0 x ? ?'
+    return get_expr(tools)(edges, [expr, ''] if edges.format.num_planes > 1 else expr)
+
+
 def CartoonEdges(clip: vs.VideoNode, low: int = 0, high: int = 255, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
     """Should behave like mt_edge(mode="cartoon")"""
-    valuerange = (1 << clip.format.bits_per_sample)
-    maxvalue = valuerange - 1
-    
-    low = scale8(low, maxvalue)
-    high = scale8(high, maxvalue)
     edges = core.std.Convolution(clip, matrix=[0,-2,1,0,1,0,0,0,0], saturate=True)
-    EXPR = get_expr(tools)
-    return EXPR(edges, ['x {high} >= {maxvalue} x {low} <= 0 x ? ?'
-                                 .format(low=low, high=high, maxvalue=maxvalue), ''])
+    return _edge_thresholds(edges, low, high, tools)
 
 def RobertsEdges(clip: vs.VideoNode, low: int = 0, high: int = 255, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
     """Should behave like mt_edge(mode="roberts")"""
-    valuerange = (1 << clip.format.bits_per_sample)
-    maxvalue = valuerange - 1
-    
-    low = scale8(low, maxvalue)
-    high = scale8(high, maxvalue)
     edges = core.std.Convolution(clip, matrix=[0,0,0,0,2,-1,0,-1,0], divisor=2, saturate=False)
-    EXPR = get_expr(tools)
-    return EXPR(edges, ['x {high} >= {maxvalue} x {low} <= 0 x ? ?'
-                                 .format(low=low, high=high, maxvalue=maxvalue), ''])
+    return _edge_thresholds(edges, low, high, tools)
 
 # from https://github.com/dnjulek/jvsfunc/blob/main/jvsfunc/mask.py -> Tcanny
 def dehalo_mask(src: vs.VideoNode, expand: float = 0.5, iterations: int = 2, brz: int = 255, shift: int = 8, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
@@ -152,8 +164,7 @@ def dehalo_mask(src: vs.VideoNode, expand: float = 0.5, iterations: int = 2, brz
     if (TCANNY := get_tcanny(tools)) is not None:
         mask1 = EXPR(TCANNY(edge, sigma=sqrt(expand * 2), mode=-1), ["x 16 *"])
     else:
-        radius = max(1, round(sqrt(expand * 2) * 1.5))
-        mask1 = EXPR(BoxFilter(edge, radius, 3, tools=tools), ["x 16 *"])
+        mask1 = EXPR(GaussBlur(edge, sqrt(expand * 2), tools=tools), ["x 16 *"])
 
     mask2 = edge
     for _ in range(iterations):
@@ -167,7 +178,7 @@ def dehalo_mask(src: vs.VideoNode, expand: float = 0.5, iterations: int = 2, brz
     mask4 = mask3 if brz < 255 else mask2
     mask4 = mask4.std.Convolution(matrix=[1, 2, 1, 2, 4, 2, 1, 2, 1])
 
-    return Depth(EXPR([mask1, mask4], ["x y min"]), src.format.bits_per_sample, range=1)
+    return Depth(_full_range(EXPR([mask1, mask4], ["x y min"])), src.format.bits_per_sample, range_in=1, range=1)
 
 
 def hue_mask(clip: vs.VideoNode, min_hue: Union[float, int], max_hue: Union[float, int], tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
@@ -185,23 +196,16 @@ def hue_mask(clip: vs.VideoNode, min_hue: Union[float, int], max_hue: Union[floa
     if clip.format.color_family != vs.RGB:
         raise ValueError("Input clip must be in an RGB-based format.")
     
-    # Ensure input is in a supported RGB format with consistent bit depth
-    if clip.format.bits_per_sample != 8:
-        clip = core.resize.Bicubic(clip, format=vs.RGB24)
-    
-    # Convert to HSL
-    hsl_clip = core.resize.Bicubic(clip, format=vs.YUV444P8, matrix_in_s="709")
-    hue = core.std.ShufflePlanes(hsl_clip, planes=0, colorfamily=vs.GRAY)
-    
+    if clip.format.id != vs.RGBS:
+        clip = core.resize.Bicubic(clip, format=vs.RGBS)
+
     EXPR = get_expr(tools)
-    # Build the mask
-    mask = EXPR(
-        [hue],
-        expr=f"x {min_hue} >= x {max_hue} <= and 255 0 ?"
-    )
-    
-    # Ensure mask is 8-bit grayscale
-    return core.resize.Bicubic(mask, format=vs.GRAY8)
+    rgb = [core.std.ShufflePlanes(clip, i, vs.GRAY) for i in range(3)]
+    largest = EXPR(rgb, "x y max z max")
+    chroma = EXPR(rgb, "x y max z max x y min z min -")
+    # hue of HSL/HSV (red 0, green 1/3, blue 2/3); grey has none and stays out of the mask
+    hue = EXPR(rgb + [largest, chroma], "b 0 <= -1 a x = y z - b / y z < 6 0 ? + a y = z x - b / 2 + x y - b / 4 + ? ? 6 / ?")
+    return _full_range(EXPR(hue, f"x 0 >= x {min_hue} >= and x {max_hue} <= and 255 0 ?", format=vs.GRAY8))
 
 
 def FinegrainMask(clip: vs.VideoNode, mode: str="RemoveGrain", tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
@@ -309,7 +313,7 @@ def make_color_mask(clip: vs.VideoNode,
     Generate a binary mask where pixels close to a given RGB color are white (255), others black.
     Works consistently across float and integer RGB formats.
     """
-    if clip.format.color_family != vs.RGB:
+    if clip.format.id != vs.RGBS:
         clip = core.resize.Bicubic(clip, format=vs.RGBS)  # Always use float RGB internally
 
     # Extract float RGB channels (0–1.0)
@@ -502,6 +506,9 @@ def MotionMask(clip: vs.VideoNode, planes: Optional[Union[int, Sequence[int]]] =
     sc_clip = misc.SCDetect(clip, threshold=tht / 255, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools)
     sc_scaled = sc_value * max_val // 255
     blank = core.std.BlankClip(clip, color=[sc_scaled] * num_planes)
+    if num_planes > 1 and len(set(planes)) < num_planes:
+        # unprocessed planes are copied on a scene change, too
+        blank = core.std.ShufflePlanes([blank if p in planes else clip for p in range(num_planes)], [0, 1, 2], fmt.color_family)
 
     def _select(n: int, f: vs.VideoFrame) -> vs.VideoNode:
         return blank if f.props.get("_SceneChangePrev", 0) == 1 else diff_clip

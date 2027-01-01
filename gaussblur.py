@@ -36,8 +36,8 @@ def GaussBlur(
     tools: Optional[Mapping[str, str]] = None,
 ) -> vs.VideoNode:
     """
-    Standalone Gaussian blur. Drop-in replacement for:
-      core.tcanny.TCanny(..., mode=-1, sigma=sigma, planes=planes)
+    Standalone Gaussian blur, like core.tcanny.TCanny(..., mode=-1, sigma=sigma, planes=planes).
+    One sigma is used for every plane as it is; TCanny reduces it for subsampled chroma.
 
     - Small sigma  -> exact Gaussian via std.Convolution
     - Large sigma  -> 3-pass BoxBlur approximation (tools['boxblur'] picks the BoxBlur)
@@ -124,7 +124,7 @@ def _gauss_blur_per_plane(
 
     cf = clip.format.color_family
     if cf == vs.YUV:
-        return core.std.ShufflePlanes(gray_clips, planes=[0, 0, 0], color_family=vs.YUV)
+        return core.std.ShufflePlanes(gray_clips, planes=[0, 0, 0], colorfamily=vs.YUV)
     elif cf == vs.RGB:
-        return core.std.ShufflePlanes(gray_clips, planes=[0, 0, 0], color_family=vs.RGB)
+        return core.std.ShufflePlanes(gray_clips, planes=[0, 0, 0], colorfamily=vs.RGB)
     return gray_clips[0]

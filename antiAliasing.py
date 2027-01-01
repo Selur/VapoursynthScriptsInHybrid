@@ -205,8 +205,12 @@ def aaf(                \
 
     isGray = (inputClip.format.color_family == vs.GRAY)
 
-    neutral = 1 << (inputClip.format.bits_per_sample - 1)
-    peak = (1 << inputClip.format.bits_per_sample) - 1
+    isRGB = (inputClip.format.color_family == vs.RGB)
+    isFloat = (inputClip.format.sample_type == vs.FLOAT)
+    planes = [0, 1, 2] if isRGB else [0]
+
+    neutral = 0.0 if isFloat else 1 << (inputClip.format.bits_per_sample - 1)
+    peak = 1.0 if isFloat else (1 << inputClip.format.bits_per_sample) - 1
 
     if aay > 0:
         # Do the upscaling
@@ -233,7 +237,7 @@ def aaf(                \
     # Restore original scaling
     aa = aa.resize.Lanczos(sx, sy)
 
-    repMode = [18] if isGray else [18, 0]
+    repMode = [18] if isGray or isRGB else [18, 0]
 
     if mode == "repair":
       return tool_function(tools, 'rg', 'Repair')(aa, inputClip, mode=repMode)
@@ -242,14 +246,15 @@ def aaf(                \
         return aa
 
     # u=1, v=1 is not directly so use the copy
-    mask = core.std.MakeDiff(inputClip.std.Maximum(planes=0)\
-                             , inputClip.std.Minimum(planes=0)\
-                             , planes=0)
-    expr = 'x {i} > {estr} x {neutral} - {j} 90 / * {bstr} + ?'.format(i=scale(218, peak), estr=scale(estr, peak), neutral=neutral, j=estr - bstr, bstr=scale(bstr, peak))
+    mask = core.std.MakeDiff(inputClip.std.Maximum(planes=planes)\
+                             , inputClip.std.Minimum(planes=planes)\
+                             , planes=planes)
+    # 218 is the neutral 128 of MakeDiff plus 90
+    expr = 'x {i} > {estr} x {neutral} - {j} 90 / * {bstr} + ?'.format(i=scale(90 if isFloat else 218, peak), estr=scale(estr, peak), neutral=neutral, j=estr - bstr, bstr=scale(bstr, peak))
     EXPR = get_expr(tools)
-    mask = EXPR(mask, expr=[expr] if isGray else [expr, ''])
+    mask = EXPR(mask, expr=[expr] if isGray or isRGB else [expr, ''])
 
-    merged = core.std.MaskedMerge(inputClip, aa, mask, planes=0)
+    merged = core.std.MaskedMerge(inputClip, aa, mask, planes=planes)
     if aas > 0.84:
         return merged
     return tool_function(tools, 'rg', 'Repair')(merged, inputClip, mode=repMode)

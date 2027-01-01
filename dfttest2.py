@@ -341,6 +341,8 @@ def DFTTest2(
 
     pmin *= wscale
     pmax *= wscale
+    if filter_type == 5:
+        pmin = f0beta  # the exponent takes the slot of pmin, which ftype 0 does not use
 
     if isinstance(backend, Backend.cuFFT):
         rdft = core.dfttest2_cuda.RDFT
@@ -381,6 +383,7 @@ def DFTTest2(
             block_step=block_step,
             planes=planes,
             filter_type=filter_type,
+            zero_mean=zero_mean,
             window_freq=window_freq,
             opt=backend.opt
         )

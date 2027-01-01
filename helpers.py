@@ -211,7 +211,25 @@ def tool_function(tools: Optional[Mapping[str, str]], family: str, function: str
 
     value = pick_tool(tools, family, order, usable) or order[-1]
     namespace, name = name_in(value)
+    if (namespace, name) == ('neo_fft', 'FFT3D') and usable(value):
+        return _neo_fft_fft3d
     return getattr(getattr(core, namespace), name)
+
+
+def _neo_fft_fft3d(clip: vs.VideoNode, *args: Any, **kwargs: Any) -> vs.VideoNode:
+    '''core.neo_fft.FFT3D, which limits float planes to 0..1: float chroma is moved there and back.'''
+    if clip.format.color_family != vs.YUV or clip.format.sample_type != vs.FLOAT:
+        return core.neo_fft.FFT3D(clip, *args, **kwargs)
+    planes = kwargs.get('planes')
+    planes = [planes] if isinstance(planes, int) else list(planes or range(3))
+    moved = [p for p in (1, 2) if p in planes]
+    shifted = core.std.Expr(clip, ['x 0.5 +' if p in moved else '' for p in range(3)])
+    out = core.neo_fft.FFT3D(shifted, *args, **kwargs)
+    return core.std.Expr(out, ['x 0.5 -' if p in moved else '' for p in range(3)])
+
+
+# callers read the name of the plugin function
+_neo_fft_fft3d.name = 'FFT3D'
 
 
 class Range:
@@ -506,6 +524,18 @@ def _akarin_expr(clips: Union[vs.VideoNode, Sequence[vs.VideoNode]], expr: Union
     expr = [_pow_guard(e) for e in expr] if isinstance(expr, (list, tuple)) else _pow_guard(expr)
     return core.akarin.Expr(clips, expr, *args, **kwargs)
 
+def _cranexpr_expr(clips: Union[vs.VideoNode, Sequence[vs.VideoNode]], expr: Union[str, List[str], Tuple[str, ...]], *args: Any, **kwargs: Any) -> vs.VideoNode:
+    '''cranexpr.Expr with the results of akarin and std: pow and sqrt of a negative value give 0, 9-15 bit output ends at the peak of the format.'''
+    target = kwargs.get('format', args[0] if args else None)
+    fmt = (clips if isinstance(clips, vs.VideoNode) else clips[0]).format if target is None else core.get_video_format(int(target))
+    limit = f' {(1 << fmt.bits_per_sample) - 1} min' if fmt.sample_type == vs.INTEGER and 8 < fmt.bits_per_sample < 16 else ''
+
+    def guard(text: str) -> str:
+        if not text.strip():
+            return text
+        return ' '.join('0 max sqrt' if token == 'sqrt' else token for token in _pow_guard(text).split()) + limit
+    return core.cranexpr.Expr(clips, [guard(e) for e in expr] if isinstance(expr, (list, tuple)) else guard(expr), *args, **kwargs)
+
 # Namespaces whose functions return GPU-resident frames (VapourSynth R80+); their results are downloaded by gpu_download().
 _GPU_RESIDENT = ('vsfeel', 'bm3dvk', 'bm3dvk2', 'knlmvk')
 
@@ -550,6 +580,46 @@ def vsfeel_vk(function: str) -> Callable[..., vs.VideoNode]:
     return run
 
 
+def run_at_16(function: Callable[..., vs.VideoNode], clip: vs.VideoNode, **kwargs: Any) -> vs.VideoNode:
+    '''function(clip, **kwargs) for a plugin without 9-15 bit input: such clips, also clip arguments, run at 16 bit.'''
+    def to_16(value: Any) -> Any:
+        if isinstance(value, vs.VideoNode) and value.format.sample_type == vs.INTEGER and 8 < value.format.bits_per_sample < 16:
+            return core.resize.Point(value, format=value.format.replace(bits_per_sample=16))
+        return value
+    out = function(to_16(clip), **{key: to_16(value) for key, value in kwargs.items()})
+    return out if out.format.id == clip.format.id else core.resize.Point(out, format=clip.format.id)
+
+
+def CAS(clip: vs.VideoNode, sharpness: float = 0.5, planes: Optional[Union[int, Sequence[int]]] = None) -> vs.VideoNode:
+    '''core.cas.CAS with a correct last column: the plugin reads beyond the right edge of planes whose width is no multiple of 16.
+
+    planes: default as in the plugin, all for RGB, else the first.
+    '''
+    fmt = clip.format
+    if planes is None:
+        planes = range(3) if fmt.color_family == vs.RGB else [0]
+    planes = [planes] if isinstance(planes, int) else list(planes)
+    if all((clip.width >> (fmt.subsampling_w if p else 0)) % 16 == 0 for p in planes):
+        return core.cas.CAS(clip, sharpness=sharpness, planes=planes)
+
+    def sharpen(plane: vs.VideoNode) -> vs.VideoNode:
+        width, missing = plane.width, -plane.width % 16
+        if missing == 0:
+            return core.cas.CAS(plane, sharpness=sharpness)
+        if width <= missing:
+            return core.cas.CAS(plane, sharpness=sharpness, opt=1)  # too narrow to mirror, the C code has no such problem
+        # mirrored without repeating the last column, as the C code of the plugin does it
+        mirrored = core.std.CropRel(plane, left=width - 1 - missing, right=1).std.FlipHorizontal()
+        padded = core.std.StackHorizontal([plane, mirrored])
+        return core.std.CropRel(core.cas.CAS(padded, sharpness=sharpness), right=missing)
+
+    if fmt.num_planes == 1:
+        return sharpen(clip)
+    parts = [core.std.ShufflePlanes(clip, p, vs.GRAY) for p in range(fmt.num_planes)]
+    parts = [sharpen(part) if p in planes else part for p, part in enumerate(parts)]
+    return core.std.CopyFrameProps(core.std.ShufflePlanes(parts, [0, 0, 0], fmt.color_family), clip)
+
+
 def bilateral_port_args(namespace: str, sigma_spatial: float) -> Dict[str, Any]:
     '''Extra arguments for a GPU bilateral port: bilateralgpu_rtc fails with shared memory above radius 49 (radius ~ 3 * sigma_spatial).'''
     return {'use_shared_memory': False} if namespace == 'bilateralgpu_rtc' and 3 * sigma_spatial >= 49 else {}
@@ -562,7 +632,7 @@ def expr_backend(tools: Optional[Mapping[str, str]] = None) -> str:
 def get_expr(tools: Optional[Mapping[str, str]] = None) -> Callable[..., vs.VideoNode]:
     '''Return the Expr backend: tools['expr'], else the best available of akarin, cranexpr, std.'''
     name = expr_backend(tools)
-    return _akarin_expr if name == 'akarin' else getattr(core, tool_namespace('expr', name)).Expr
+    return {'akarin': _akarin_expr, 'cranexpr': _cranexpr_expr}.get(name) or core.std.Expr
 
 
 _EXPR_VARIABLES = 'xyzabcdefghijklmnopqrstuvw'
@@ -833,6 +903,8 @@ def NNEDI3(clip: vs.VideoNode, gpu: Optional[bool] = None, device: Optional[int]
 
 
 ## EEDI3 -----------------------------------------------------------------------------------------
+# Namespaces whose filters take 8/16 bit integer, half and float only.
+_NO_9_TO_15_BIT = ('vszipcu', 'vszipcl')
 # (namespace, function, name of its device argument, parameters beyond the common set)
 # Older plugins stay in the list for compatibility, even where they are rarely offered.
 _EEDI3_IMPLS = (
@@ -919,7 +991,8 @@ def EEDI3(clip: vs.VideoNode, gpu: Optional[bool] = None, device: Optional[int] 
         deviceArg = {(ns, fn): dev for ns, fn, dev, _ in _EEDI3_IMPLS}[(namespace, function)]
         if deviceArg is not None and device is not None and device >= 0:
             args[deviceArg] = device
-        return getattr(getattr(core, namespace), function)(clip, **args)
+        call = getattr(getattr(core, namespace), function)
+        return run_at_16(call, clip, **args) if namespace in _NO_9_TO_15_BIT else call(clip, **args)
     raise vs.Error('EEDI3: no usable implementation loaded for this call '
                    '(looked for %s)' % ', '.join('%s.%s' % nf for nf in order))
 
@@ -927,7 +1000,7 @@ def EEDI3(clip: vs.VideoNode, gpu: Optional[bool] = None, device: Optional[int] 
 ## DFTTest ---------------------------------------------------------------------------------------
 # Parameters core.dfttest.DFTTest and core.neo_fft.DFTTest know but the GPU implementations do not.
 _DFTTEST_NOT_IN_VSZIPCU = ('smode', 'tmode', 'tosize', 'nlocation', 'alpha', 'opt')
-_DFTTEST_NOT_IN_DFTTEST2 = ('tmode', 'tosize', 'opt')
+_DFTTEST_NOT_IN_DFTTEST2 = ('tmode', 'tosize', 'nlocation', 'opt')
 # GPU backends of dfttest2 that are fixed to sbsize=16 and tbsize in (1, 3, 5, 7); the CPU one ('dfttest2cpu') is too.
 _DFTTEST2_FIXED_BLOCK = ('dfttest2_nvrtc', 'dfttest2_hiprtc')
 # ... and the ones that take any block size.
@@ -937,16 +1010,16 @@ _DFTTEST2_ANY_BLOCK = ('dfttest2_cuda', 'dfttest2_hip')
 def _vszipcuCanRun(kwargs: Dict[str, Any]) -> bool:
     if not hasattr(core, 'vszipcu'):
         return False
-    # An NVRTC port: 16x16 spatial window only, and it rejects an even temporal window.
-    if kwargs.get('sbsize', 16) != 16 or kwargs.get('tbsize', 3) % 2 == 0:
+    # An NVRTC port: 16x16 spatial window and a temporal window of 1, 3, 5 or 7 only.
+    if not _dfttest2FixedBlock(kwargs):
         return False
     return not any(name in kwargs for name in _DFTTEST_NOT_IN_VSZIPCU)
 
 
 def _vsfeelCanRun(kwargs: Dict[str, Any]) -> bool:
-    # Vulkan port of the fixed-block kernels: 16x16 spatial window, odd temporal window; 16 bit integer, 16 or 32 bit float
+    # Vulkan port of the fixed-block kernels: 16x16 spatial window, temporal window 1, 3, 5 or 7; 16 bit integer, 16 or 32 bit float
     # input (vapoursynth-feel 1.2.0+), other integer depths are run at 16 bit by DFTTest().
-    if not hasattr(core, 'vsfeel') or kwargs.get('sbsize', 16) != 16 or kwargs.get('tbsize', 3) % 2 == 0:
+    if not hasattr(core, 'vsfeel') or not _dfttest2FixedBlock(kwargs):
         return False
     return not any(name in kwargs for name in _DFTTEST_NOT_IN_VSZIPCU)
 
@@ -955,8 +1028,12 @@ def _dfttest2FixedBlock(kwargs: Dict[str, Any]) -> bool:
     return kwargs.get('sbsize', 16) == 16 and kwargs.get('tbsize', 3) in (1, 3, 5, 7)
 
 
+def _dfttest2Knows(kwargs: Dict[str, Any]) -> bool:
+    return kwargs.get('smode', 1) == 1 and not any(name in kwargs for name in _DFTTEST_NOT_IN_DFTTEST2)
+
+
 def _dfttest2CanRun(kwargs: Dict[str, Any]) -> bool:
-    if any(name in kwargs for name in _DFTTEST_NOT_IN_DFTTEST2):
+    if not _dfttest2Knows(kwargs):
         return False
     if _dfttest2FixedBlock(kwargs):
         return any(hasattr(core, name) for name in _DFTTEST2_FIXED_BLOCK + _DFTTEST2_ANY_BLOCK)
@@ -964,8 +1041,9 @@ def _dfttest2CanRun(kwargs: Dict[str, Any]) -> bool:
 
 
 def _dfttest2CpuCanRun(kwargs: Dict[str, Any]) -> bool:
-    return hasattr(core, 'dfttest2_cpu') and _dfttest2FixedBlock(kwargs) \
-        and not any(name in kwargs for name in _DFTTEST_NOT_IN_DFTTEST2)
+    # dfttest2_cpu is only right with the rectangular temporal window (twin 7), the others darken the picture
+    return hasattr(core, 'dfttest2_cpu') and _dfttest2FixedBlock(kwargs) and _dfttest2Knows(kwargs) \
+        and (kwargs.get('twin', 7) == 7 or kwargs.get('tbsize', 3) == 1)
 
 
 def _dfttest2GpuBackend(kwargs: Dict[str, Any], device_id: int) -> Any:
@@ -1050,7 +1128,7 @@ def BM3D(clip: vs.VideoNode, sigma: Sequence[float], radius: int = 0, block_step
     default order skips the Vulkan ports when the core's Vulkan device is a CPU (llvmpipe); it matters where every plugin is autoloaded (Linux, macOS), with explicit loading only
     the chosen one is there anyway. A GPU plugin that cannot create its filter (no usable card, e.g. an AMD iGPU the bundled ROCm runtime does not support) is skipped with
     a warning, so a GPU choice should be loaded together with bm3dcpu. With the BM3DCUDA plugins, planes with
-    sigma 0 are undefined unless chroma=True. tools['bm3d'] (when backend is not given) moves that implementation to
+    sigma 0 are undefined unless chroma=True, with core.bm3d and radius > 0 they always are. tools['bm3d'] (when backend is not given) moves that implementation to
     the front if it is loaded, otherwise it warns; everything else keeps the default order.
     '''
     if clip.format.sample_type != vs.FLOAT or clip.format.bits_per_sample != 32:
@@ -1104,12 +1182,12 @@ def bm3d_implementation(backend: Optional[str] = None, tools: Optional[Mapping[s
 
 def _bm3d_order(backend: Optional[str], tools: Optional[Mapping[str, str]]) -> Tuple[str, ...]:
     '''The BM3D implementations in the order to try them; backend, else tools['bm3d'], moves one to the front.'''
-    order = _BM3D_IMPLEMENTATIONS + ('bm3d', 'vszip')
-    first = pick_tool(tools, 'bm3d', order) if backend is None and tools else None
+    every = order = _BM3D_IMPLEMENTATIONS + ('bm3d', 'vszip')
+    if backend is None and _vulkan_on_cpu():
+        order = tuple(name for name in order if name not in _BM3D_VULKAN)
+    first = pick_tool(tools, 'bm3d', order, candidates=every) if backend is None and tools else None
     if first is not None:
         order = (first,) + tuple(name for name in order if name != first)
-    elif backend is None and _vulkan_on_cpu():
-        order = tuple(name for name in order if name not in _BM3D_VULKAN)
     if backend is not None:
         if backend not in order:
             raise vs.Error(f'BM3D: unknown backend "{backend}", use one of {", ".join(order)}')
@@ -1174,11 +1252,16 @@ def NLMeans(
     picks" and is left out. tools['nlmeans'] names the implementation to use. vszip (CPU) needs vszip 24 or
     newer, vszipvk (vszip on the Vulkan GPU) vszip 25 and VapourSynth R82. knlmvk (Vulkan, VapourSynth R80+)
     returns GPU-resident frames and is downloaded here. vszipvk and vsfeel (Vulkan, VapourSynth R80+) are only used by name.
+    nlm_ispc is not used for wmode 0 (the default), where it returns wrong pixels.
     """
     functions = dict(_NLMEANS_IMPLEMENTATIONS)
-    namespace = pick_tool(tools, 'nlmeans', list(functions),
-                          lambda n: tool_loaded('nlmeans', n) if n in ('vszipvk', 'vsfeel')
-                          else hasattr(core, n) and hasattr(getattr(core, n), functions[n]),
+
+    def usable(n: str) -> bool:
+        if n in ('vszipvk', 'vsfeel'):
+            return tool_loaded('nlmeans', n)
+        return hasattr(core, n) and hasattr(getattr(core, n), functions[n]) and (n != 'nlm_ispc' or bool(wmode))
+
+    namespace = pick_tool(tools, 'nlmeans', list(functions), usable,
                           candidates=list(functions) + ['vszipvk', 'vsfeel'])
     if namespace in ('vszipvk', 'vsfeel'):
         kwargs = {'d': d, 'a': a, 's': s, 'h': h, 'channels': channels, 'wmode': wmode, 'wref': wref, 'rclip': rclip}
@@ -1193,9 +1276,12 @@ def NLMeans(
             kwargs['device_id'] = device_id
         if device_type is not None and namespace == 'knlm':
             kwargs['device_type'] = device_type
-        out = getattr(getattr(core, namespace), name)(clip, **kwargs)
+        call = getattr(getattr(core, namespace), name)
+        if namespace in _NO_9_TO_15_BIT:
+            return run_at_16(call, clip, **kwargs)
+        out = call(clip, **kwargs)
         return core.std.GPUDownload(out) if namespace == 'knlmvk' else out
-    raise vs.Error('NLMeans: none of %s is loaded'
+    raise vs.Error('NLMeans: none of %s is loaded and can serve this call (nlm_ispc needs wmode 1-3)'
                    % ', '.join(namespace for namespace, _ in _NLMEANS_IMPLEMENTATIONS))
 
 
@@ -1234,73 +1320,47 @@ def KNLMeansCL(
 
 # neo-smo wrapper functions ----------------------------------------------------------------
 
-def Repair(clip: vs.VideoNode, mode: int = 1, modeU: Optional[int] = None, modeV: Optional[int] = None,
-           planes: Optional[Union[int, Sequence[int]]] = None,
+def _given(**kwargs: Any) -> Dict[str, Any]:
+    return {key: value for key, value in kwargs.items() if value is not None}
+
+
+def Repair(clip: vs.VideoNode, repairclip: vs.VideoNode, mode: Union[int, Sequence[int]] = 1,
            tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
-    '''Repair using neo_smo.'''
-    func = tool_function(tools, 'repair', 'Repair')
-    kwargs = {'mode': mode}
-    if modeU is not None: kwargs['modeU'] = modeU
-    if modeV is not None: kwargs['modeV'] = modeV
-    if planes is not None: kwargs['planes'] = planes
-    return func(clip, **kwargs)
+    '''Repair using neo_smo, mode per plane.'''
+    return tool_function(tools, 'repair', 'Repair')(clip, repairclip, mode=mode)
 
 
-def Clense(clip: vs.VideoNode, threshold: float = 8.0, thresholdU: Optional[float] = None,
-           thresholdV: Optional[float] = None, planes: Optional[Union[int, Sequence[int]]] = None,
-           tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
-    '''Clense (temporal clamp) using neo_smo.'''
-    func = tool_function(tools, 'clense', 'Clense')
-    kwargs = {'threshold': threshold}
-    if thresholdU is not None: kwargs['thresholdU'] = thresholdU
-    if thresholdV is not None: kwargs['thresholdV'] = thresholdV
-    if planes is not None: kwargs['planes'] = planes
-    return func(clip, **kwargs)
+def Clense(clip: vs.VideoNode, previous: Optional[vs.VideoNode] = None, next: Optional[vs.VideoNode] = None,
+           planes: Optional[Union[int, Sequence[int]]] = None, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
+    '''Clense (temporal median of three frames) using neo_smo.'''
+    return tool_function(tools, 'clense', 'Clense')(clip, **_given(previous=previous, next=next, planes=planes))
 
 
-def ForwardClense(clip: vs.VideoNode, threshold: float = 8.0, thresholdU: Optional[float] = None,
-                  thresholdV: Optional[float] = None, planes: Optional[Union[int, Sequence[int]]] = None,
+def ForwardClense(clip: vs.VideoNode, planes: Optional[Union[int, Sequence[int]]] = None,
                   tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
-    '''ForwardClense (forward temporal clamp) using neo_smo.'''
-    func = tool_function(tools, 'clense', 'ForwardClense')
-    kwargs = {'threshold': threshold}
-    if thresholdU is not None: kwargs['thresholdU'] = thresholdU
-    if thresholdV is not None: kwargs['thresholdV'] = thresholdV
-    if planes is not None: kwargs['planes'] = planes
-    return func(clip, **kwargs)
+    '''ForwardClense (Clense with the next two frames) using neo_smo.'''
+    return tool_function(tools, 'clense', 'ForwardClense')(clip, **_given(planes=planes))
 
 
-def BackwardClense(clip: vs.VideoNode, threshold: float = 8.0, thresholdU: Optional[float] = None,
-                   thresholdV: Optional[float] = None, planes: Optional[Union[int, Sequence[int]]] = None,
+def BackwardClense(clip: vs.VideoNode, planes: Optional[Union[int, Sequence[int]]] = None,
                    tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
-    '''BackwardClense (backward temporal clamp) using neo_smo.'''
-    func = tool_function(tools, 'clense', 'BackwardClense')
-    kwargs = {'threshold': threshold}
-    if thresholdU is not None: kwargs['thresholdU'] = thresholdU
-    if thresholdV is not None: kwargs['thresholdV'] = thresholdV
-    if planes is not None: kwargs['planes'] = planes
-    return func(clip, **kwargs)
+    '''BackwardClense (Clense with the previous two frames) using neo_smo.'''
+    return tool_function(tools, 'clense', 'BackwardClense')(clip, **_given(planes=planes))
 
 
-def TemporalRepair(clip: vs.VideoNode, threshold: float = 8.0, thresholdU: Optional[float] = None,
-                   thresholdV: Optional[float] = None, planes: Optional[Union[int, Sequence[int]]] = None,
+def TemporalRepair(clip: vs.VideoNode, repairclip: vs.VideoNode, mode: Union[int, Sequence[int]] = 0,
+                   planes: Optional[Union[int, Sequence[int]]] = None,
                    tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
     '''TemporalRepair using neo_smo.'''
-    func = tool_function(tools, 'temporalrepair', 'TemporalRepair')
-    kwargs = {'threshold': threshold}
-    if thresholdU is not None: kwargs['thresholdU'] = thresholdU
-    if thresholdV is not None: kwargs['thresholdV'] = thresholdV
-    if planes is not None: kwargs['planes'] = planes
-    return func(clip, **kwargs)
+    return tool_function(tools, 'temporalrepair', 'TemporalRepair')(clip, repairclip, mode=mode, **_given(planes=planes))
 
 
-def CCD(clip: vs.VideoNode, threshold: float = 8.0, planes: Optional[Union[int, Sequence[int]]] = None,
+def CCD(clip: vs.VideoNode, threshold: float = 8.0, temporal_radius: Optional[int] = None,
+        points: Optional[Sequence[int]] = None, scale: Optional[float] = None, ref: Optional[vs.VideoNode] = None,
         tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
-    '''CCD (color denoising) using neo_smo. Does not support GRAY.'''
-    func = tool_function(tools, 'ccd', 'CCD')
-    kwargs = {'threshold': threshold}
-    if planes is not None: kwargs['planes'] = planes
-    return func(clip, **kwargs)
+    '''CCD (color denoising) using zsmooth or neo_smo. Does not support GRAY.'''
+    return tool_function(tools, 'ccd', 'CCD')(clip, threshold=threshold,
+                                              **_given(temporal_radius=temporal_radius, points=points, scale=scale, ref=ref))
 
 
 def _deen_table(rad: int, thr: int, min_: float) -> Dict[Tuple[int, int], int]:

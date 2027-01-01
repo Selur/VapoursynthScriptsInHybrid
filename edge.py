@@ -22,8 +22,11 @@ def bbmod(c: vs.VideoNode, cTop: int, cBottom: int, cLeft: int, cRight: int, thr
     if blur <= 0:
         raise vs.Error('bbmod: blur must be greater than 0')
 
-    neutral = 1 << (c.format.bits_per_sample - 1)
-    peak = (1 << c.format.bits_per_sample) - 1
+    isFloat = c.format.sample_type == vs.FLOAT
+    neutral = 0.0 if isFloat else 1 << (c.format.bits_per_sample - 1)
+    peak = 1.0 if isFloat else (1 << c.format.bits_per_sample) - 1
+    black = 0.0 if isFloat else scale(16, peak)
+    limit = scale(thresh, peak)  # around the neutral value of MakeDiff
 
     BicubicResize = partial(core.resize.Bicubic, filter_param_a=1, filter_param_b=0)
 
@@ -47,12 +50,13 @@ def bbmod(c: vs.VideoNode, cTop: int, cBottom: int, cLeft: int, cRight: int, thr
         originalBlurChroma = BicubicResize(BicubicResize(EXPR(last, expr=[f'x {neutral} - abs 2 *', '']), blurWidth * 2, cTop * 2), cWidth * 2, cTop * 2)
         originalBlur = BicubicResize(BicubicResize(last, blurWidth * 2, cTop * 2), cWidth * 2, cTop * 2)
 
-        balancedChroma = EXPR([original, originalBlurChroma, referenceBlurChroma], expr=['', f'z y / 8 min 0.4 max x {neutral} - * {neutral} +'])
-        expr = 'z {i} - y {i} - / 8 min 0.4 max x {i} - * {i} +'.format(i=scale(16, peak))
+        ratio = 'z 0.5 + y 0.5 + /' if isFloat else 'z y /'  # of the chroma values as in integer formats
+        balancedChroma = EXPR([original, originalBlurChroma, referenceBlurChroma], expr=['', f'{ratio} 8 min 0.4 max x {neutral} - * {neutral} +'])
+        expr = 'z {i} - y {i} - / 8 min 0.4 max x {i} - * {i} +'.format(i=black)
         balancedLuma = EXPR([balancedChroma, originalBlur, referenceBlur], expr=[expr, 'z y - x +'])
 
         difference = core.std.MakeDiff(balancedLuma, original)
-        difference = EXPR(difference, expr=[f'x {scale(128 + thresh, peak)} min {scale(128 - thresh, peak)} max'])
+        difference = EXPR(difference, expr=[f'x {neutral + limit} min {neutral - limit} max'])
 
         last = core.std.MergeDiff(original, difference)
         return core.std.StackVertical([last, c2.std.CropAbs(width=cWidth * 2, height=(cHeight - cTop) * 2, top=cTop * 2)]).resize.Point(cWidth, cHeight)
