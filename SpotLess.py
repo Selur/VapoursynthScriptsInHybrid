@@ -19,6 +19,7 @@ Requirements
   tmedian      (core.tmedian)  – or zsmooth / ttmpsm
   misc         (core.misc)     – or hysteresis
   akarin / cranexpr / std.Expr – for mask Expr operations
+  spotless     (core.spotless) – optional, does the sharpening and the masks of SpotDelta much faster, same result
 
 Usage
 -----
@@ -363,8 +364,11 @@ def _unsharp_mask(clip: vs.VideoNode,
                   threshold: int = 1, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
     """
     Unsharp mask applied to luma only.
-    Uses native BoxBlur and MakeDiff; inverse diff applied via Expr.
+    Uses the spotless plugin if it is loaded, else BoxBlur and MakeDiff; inverse diff applied via Expr.
     """
+    if hasattr(core, 'spotless'):
+        return core.spotless.Sharpen(clip, strength=strength, radius=radius, threshold=threshold)
+
     luma    = GetPlane(clip,0)
     blurred = _boxblur_fn(tools=tools)(luma, hradius=radius, vradius=radius)
 
@@ -703,6 +707,87 @@ tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
 
 
 # ---------------------------------------------------------------------------
+# Masks and restoration without the spotless plugin
+# ---------------------------------------------------------------------------
+
+def _restore_removed(source: vs.VideoNode, source_shp: vs.VideoNode, source_shp_spt: vs.VideoNode, source_lvl_shp: vs.VideoNode,
+                     source_lvl_shp_spt: vs.VideoNode, luma_brt: float, luma_expand: int, light_brt: float, dark2_brt: float,
+                     dark2_brt_limit: float, rgr: bool, rgr1: int, rgr2: int, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
+    """Bring back what SpotLess() removed from source_shp although it is no spot; the masks come from the source_lvl pair."""
+    # ── Masks (all GRAY throughout) ───────────────────────────────────────
+
+    # Luma mask: where source is brighter than filtered (bright spots)
+    # luma_brt / luma_expand are exposed as parameters so fast bright objects
+    # (e.g. a white tennis ball) can be tuned without touching the source.
+    luma_mask = _luma_delta_mask(source_lvl_shp, source_lvl_shp_spt,
+                                 '>', brightness=luma_brt, spot_size=3, tools=tools)
+    luma_mask = _expand_mask(luma_mask, luma_expand, blur=4, tools=tools)
+
+    # Chroma mask: large colour difference
+    chroma_mask = _chroma_delta_mask(source_lvl_shp, source_lvl_shp_spt,
+                                     delta=3, spot_size=3, tools=tools)
+
+    # Suppression mask: where source is darker than filtered
+    suppression_mask = _luma_delta_mask(source_lvl_shp, source_lvl_shp_spt,
+                                        '<', brightness=0.9, spot_size=2, tools=tools)
+
+    # Remove chroma mask areas that are darker than filtered (likely dirt)
+    suppressed_chroma_mask = _suppress_with(chroma_mask, suppression_mask, tools=tools)
+
+    # Edge mask: Scharr detector – sharp edges are likely dirt, not objects
+    edges     = _scharr(source_lvl_shp, tools=tools)
+    edges     = _z_padding(edges, 60, 14, 14, 10)
+    edge_mask = _binarize(edges, _scale8(52, edges), tools=tools)
+
+    # Chroma override: larger delta / spot size, not suppressed
+    chroma_override = _chroma_delta_mask(source_lvl_shp, source_lvl_shp_spt,
+                                         delta=5, spot_size=6, tools=tools)
+    chroma_override = _expand_mask(chroma_override, 3, blur=2, tools=tools)
+
+    # Dark / light masks: restore dark blobs near light blobs (e.g. shadows)
+    dark  = _luma_delta_mask(source_lvl_shp, source_lvl_shp_spt,
+                             '<', brightness=0.97,
+                             limit_brightness=0.66, spot_size=5, tools=tools)
+    light = _luma_delta_mask(source_lvl_shp, source_lvl_shp_spt,
+                             '>', brightness=light_brt, spot_size=5, tools=tools)
+    light = _z_padding(light, 60, 14, 14, 10)
+
+    dark_near_light = _must_be_near(dark, light, 28, tools=tools)
+    dark_near_light = _expand_mask(dark_near_light, 3, blur=4, tools=tools)
+
+    # Secondary dark mask: stricter thresholds, no proximity requirement
+    dark2 = _luma_delta_mask(source_lvl_shp, source_lvl_shp_spt,
+                             '<',
+                             brightness           = dark2_brt,
+                             limit_brightness     = dark2_brt_limit,
+                             limit_abs_brightness = 0.12,
+                             spot_size            = 5, tools=tools)
+    dark2 = _expand_mask(dark2, 2, blur=2, tools=tools)
+
+    dark_edge_mask = _binarize(edges, _scale8(54, edges), tools=tools)
+    dark_final     = _dark_delta_mask(dark_near_light,
+                                      secondary = dark2,
+                                      edge_mask = dark_edge_mask, tools=tools)
+
+    # ── DeltaRestore ──────────────────────────────────────────────────────
+    delta_restored = _delta_restore(
+        filtered        = source_shp_spt,
+        source          = source_shp,
+        luma            = luma_mask,
+        chroma          = suppressed_chroma_mask,
+        chroma_override = chroma_override,
+        edges           = edge_mask,
+        dark            = dark_final,
+    tools=tools)
+
+    # ── Optional grain restoration ────────────────────────────────────────
+    if rgr:
+        delta_restored = _restore_grain(delta_restored, source, rgr1, rgr2, tools=tools)
+
+    return delta_restored
+
+
+# ---------------------------------------------------------------------------
 # SpotDelta
 # ---------------------------------------------------------------------------
 
@@ -890,75 +975,14 @@ tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
     else:
         source_lvl_shp_spt = source_shp_spt
 
-    # ── Masks (all GRAY throughout) ───────────────────────────────────────
-
-    # Luma mask: where source is brighter than filtered (bright spots)
-    # luma_brt / luma_expand are exposed as parameters so fast bright objects
-    # (e.g. a white tennis ball) can be tuned without touching the source.
-    luma_mask = _luma_delta_mask(source_lvl_shp, source_lvl_shp_spt,
-                                 '>', brightness=luma_brt, spot_size=3, tools=tools)
-    luma_mask = _expand_mask(luma_mask, luma_expand, blur=4, tools=tools)
-
-    # Chroma mask: large colour difference
-    chroma_mask = _chroma_delta_mask(source_lvl_shp, source_lvl_shp_spt,
-                                     delta=3, spot_size=3, tools=tools)
-
-    # Suppression mask: where source is darker than filtered
-    suppression_mask = _luma_delta_mask(source_lvl_shp, source_lvl_shp_spt,
-                                        '<', brightness=0.9, spot_size=2, tools=tools)
-
-    # Remove chroma mask areas that are darker than filtered (likely dirt)
-    suppressed_chroma_mask = _suppress_with(chroma_mask, suppression_mask, tools=tools)
-
-    # Edge mask: Scharr detector – sharp edges are likely dirt, not objects
-    edges     = _scharr(source_lvl_shp, tools=tools)
-    edges     = _z_padding(edges, 60, 14, 14, 10)
-    edge_mask = _binarize(edges, _scale8(52, edges), tools=tools)
-
-    # Chroma override: larger delta / spot size, not suppressed
-    chroma_override = _chroma_delta_mask(source_lvl_shp, source_lvl_shp_spt,
-                                         delta=5, spot_size=6, tools=tools)
-    chroma_override = _expand_mask(chroma_override, 3, blur=2, tools=tools)
-
-    # Dark / light masks: restore dark blobs near light blobs (e.g. shadows)
-    dark  = _luma_delta_mask(source_lvl_shp, source_lvl_shp_spt,
-                             '<', brightness=0.97,
-                             limit_brightness=0.66, spot_size=5, tools=tools)
-    light = _luma_delta_mask(source_lvl_shp, source_lvl_shp_spt,
-                             '>', brightness=light_brt, spot_size=5, tools=tools)
-    light = _z_padding(light, 60, 14, 14, 10)
-
-    dark_near_light = _must_be_near(dark, light, 28, tools=tools)
-    dark_near_light = _expand_mask(dark_near_light, 3, blur=4, tools=tools)
-
-    # Secondary dark mask: stricter thresholds, no proximity requirement
-    dark2 = _luma_delta_mask(source_lvl_shp, source_lvl_shp_spt,
-                             '<',
-                             brightness           = dark2_brt,
-                             limit_brightness     = dark2_brt_limit,
-                             limit_abs_brightness = 0.12,
-                             spot_size            = 5, tools=tools)
-    dark2 = _expand_mask(dark2, 2, blur=2, tools=tools)
-
-    dark_edge_mask = _binarize(edges, _scale8(54, edges), tools=tools)
-    dark_final     = _dark_delta_mask(dark_near_light,
-                                      secondary = dark2,
-                                      edge_mask = dark_edge_mask, tools=tools)
-
-    # ── DeltaRestore ──────────────────────────────────────────────────────
-    delta_restored = _delta_restore(
-        filtered        = source_shp_spt,
-        source          = source_shp,
-        luma            = luma_mask,
-        chroma          = suppressed_chroma_mask,
-        chroma_override = chroma_override,
-        edges           = edge_mask,
-        dark            = dark_final,
-    tools=tools)
-
-    # ── Optional grain restoration ────────────────────────────────────────
-    if rgr:
-        delta_restored = _restore_grain(delta_restored, source, rgr1, rgr2, tools=tools)
+    if hasattr(core, 'spotless'):
+        # the plugin does the same in one filter
+        pair = dict(mask_filtered=source_lvl_shp_spt, mask_source=source_lvl_shp) if slog else {}
+        delta_restored = core.spotless.Restore(source_shp_spt, source_shp, grain=source, luma_brt=luma_brt, luma_expand=luma_expand, light_brt=light_brt,
+                                               dark2_brt=dark2_brt, dark2_brt_limit=dark2_brt_limit, rgr=rgr, rgr1=rgr1, rgr2=rgr2, **pair)
+    else:
+        delta_restored = _restore_removed(source, source_shp, source_shp_spt, source_lvl_shp, source_lvl_shp_spt, luma_brt, luma_expand, light_brt,
+                                          dark2_brt, dark2_brt_limit, rgr, rgr1, rgr2, tools)
 
     # ── Output ────────────────────────────────────────────────────────────
     if output == 'restored':
