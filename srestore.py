@@ -42,9 +42,14 @@ def sRestoreMUVs(
     elif dclip.format.color_family != vs.YUV:
         raise vs.Error('srestore: only YUV format is supported')
 
+    if min(source.num_frames, dclip.num_frames) < 5:
+        raise vs.Error('srestore: the clip must have at least 5 frames')
+
     bits = source.format.bits_per_sample
-    neutral = 1 << (bits - 1)
-    peak = (1 << bits) - 1
+    is_float = source.format.sample_type == vs.FLOAT
+    neutral = 0.5 if is_float else 1 << (bits - 1)
+    diff_neutral = 0 if is_float else neutral  # MakeDiff centers float differences on 0
+    peak = 1.0 if is_float else (1 << bits) - 1
 
     ###### parameters & other necessary vars ######
     srad = math.sqrt(abs(speed)) * 4 if speed is not None and abs(speed) >= 1 else 12
@@ -135,11 +140,16 @@ def sRestoreMUVs(
             planes=[0]
         )
         diffm = core.std.MakeDiff(sourceDuplicate, source, planes=[0]).std.Maximum(planes=[0])
-        bmask = EXPR([qmask1, qmask2], expr=[f'x {neutral} - dup * dup y {neutral} - dup * + / {peak} *', ''])
-        expr = (
-            'x 2 * y < x {i} < and 0 y 2 * x < y {i} < and {peak} x x y + / {j} * {k} + ? ?'
-            .format(i=scale_value(4, 8, bits), peak=peak, j=scale_value(200, 8, bits), k=scale_value(28, 8, bits))
-        )
+        squares = f'x {diff_neutral} - dup * dup y {diff_neutral} - dup * + / {peak} *'
+        # 0 / 0 would stay a NaN in float
+        bmask = EXPR([qmask1, qmask2], expr=[f'x abs y abs + 0 = 0 {squares} ?' if is_float else squares, ''])
+        if is_float:
+            # the values an 8 bit MakeDiff has on a 0-1 scale; 1.0 of float luma are 219 steps
+            diffm = EXPR(diffm, expr=['x 219 * 128 + 255 /', ''])
+            i, j, k = 4 / 255, 200 / 255, 28 / 255
+        else:
+            i, j, k = (scale_value(v, 8, bits) for v in (4, 200, 28))
+        expr = f'x 2 * y < x {i} < and 0 y 2 * x < y {i} < and {peak} x x y + / {j} * {k} + ? ?'
         dmask = EXPR([diffm, diffm.std.Trim(first=2)], expr=[expr, ''])
         pmask = EXPR([dmask, bmask], expr=[f'y 0 > y {peak} < and x 0 = x {peak} = or and x y ?', ''])
 
@@ -273,8 +283,9 @@ def sRestoreMUVs(
             if self.cn3 is not None: props["_cn3"] = self.cn3
             return props
 
-    def srestore_inside(n: int, f: List[vs.VideoFrame], real_n: int, state_obj: SRestoreState) -> vs.VideoNode:
+    def srestore_inside(n: int, f: List[vs.VideoFrame], real_n: int) -> vs.VideoNode:
         n = real_n
+        state_obj = SRestoreState()  # all history comes from the properties of the previous frame, so the order of evaluation does not matter
 
         if n > 0:
             state_obj.update_from_frame(f[3])
@@ -599,7 +610,6 @@ def sRestoreMUVs(
         return clip[min(n, clip.num_frames - 1)]
 
     last_frames: List[vs.VideoNode] = []
-    state_obj = SRestoreState()
 
     for n in range(source.num_frames):
         prop_src = [
@@ -612,7 +622,7 @@ def sRestoreMUVs(
             prop_src.append(last_frames[-1])
 
         frame = source[n].std.FrameEval(
-            eval=partial(srestore_inside, real_n=n, state_obj=state_obj),
+            eval=partial(srestore_inside, real_n=n),
             prop_src=prop_src
         )
         last_frames.append(frame)

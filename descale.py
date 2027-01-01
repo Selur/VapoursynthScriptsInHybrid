@@ -39,6 +39,23 @@ def Decustom(src: vs.VideoNode, width: int, height: int, custom_kernel: Callable
     return Descale(src, width, height, custom_kernel=custom_kernel, taps=taps, border_handling=border_handling, yuv444=yuv444, gray=gray, chromaloc=chromaloc)
 
 
+# Some versions of the plugin have one function for all kernels, the others one function per kernel
+def _descale(clip: vs.VideoNode, width: int, height: int, kernel: Optional[str], custom_kernel: Optional[Callable[[float], float]], taps: Optional[int], b: Optional[float], c: Optional[float], border_handling: Optional[int]) -> vs.VideoNode:
+    if hasattr(core.descale, 'Descale'):
+        return clip.descale.Descale(width, height, kernel, custom_kernel, taps, b, c, border_handling=border_handling)
+    if custom_kernel is not None:
+        name, args = 'Decustom', dict(custom_kernel=custom_kernel, taps=taps)
+    elif kernel is None:
+        raise vs.Error('Descale: either kernel or custom_kernel must be given')
+    else:
+        name = 'De' + kernel.lower()
+        args = {'Debicubic': dict(b=b, c=c), 'Delanczos': dict(taps=taps)}.get(name, {})
+        if not hasattr(core.descale, name):
+            raise vs.Error(f'Descale: unknown kernel "{kernel}"')
+    args['border_handling'] = border_handling
+    return getattr(clip.descale, name)(width, height, **{key: value for key, value in args.items() if value is not None})
+
+
 def Descale(src: vs.VideoNode, width: int, height: int, kernel: Optional[str] = None, custom_kernel: Optional[Callable[[float], float]] = None, taps: Optional[int] = None, b: Optional[float] = None, c: Optional[float] = None, border_handling: Optional[int] = None, yuv444: bool = False, gray: bool = False, chromaloc: Optional[str] = None) -> vs.VideoNode:
     src_f = src.format
     src_cf = src_f.color_family
@@ -48,14 +65,11 @@ def Descale(src: vs.VideoNode, width: int, height: int, kernel: Optional[str] = 
     src_sh = src_f.subsampling_h
 
     if src_cf == RGB and not gray:
-        rgb = src.resize.Point(format=RGBS).descale.Descale(
-            width, height, kernel, custom_kernel, taps, b, c, border_handling=border_handling
-        )
+        rgb = _descale(src.resize.Point(format=RGBS), width, height, kernel, custom_kernel, taps, b, c, border_handling)
         return rgb.resize.Point(format=src_f.id)
 
-    y = src.resize.Point(format=GRAYS).descale.Descale(
-        width, height, kernel, custom_kernel, taps, b, c, border_handling=border_handling
-    )
+    luma = src.resize.Point(format=GRAYS, matrix_s='709') if src_cf == RGB else src.resize.Point(format=GRAYS)
+    y = _descale(luma, width, height, kernel, custom_kernel, taps, b, c, border_handling)
     y_f = core.query_video_format(GRAY, src_st, src_bits, 0, 0)
     y = y.resize.Point(format=y_f.id)
 

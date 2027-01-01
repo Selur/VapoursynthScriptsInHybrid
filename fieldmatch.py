@@ -40,7 +40,7 @@ import qtgmc
 def FieldMatch(c: vs.VideoNode) -> vs.VideoNode:
     pp = core.std.DuplicateFrames(c, frames=[0])
     cc = c
-    nn = core.std.DeleteFrames(c, frames=[0])
+    nn = core.std.DeleteFrames(c, frames=[0]) + c[-1]  # the last frame is its own next frame
 
     # Separate fields
     p2 = core.std.SeparateFields(pp)
@@ -59,7 +59,7 @@ def FieldMatch(c: vs.VideoNode) -> vs.VideoNode:
     candidates = [cc, nn, cn, nc, pp, cp, pc, deint]
 
     # Precompute IsCombed for each clip
-    combed_flags = [core.iscombed.IsCombed(clip, cthresh=12, chroma=True, blockx=16, blocky=32) for clip in candidates]
+    combed_flags = [core.iscombed.IsCombed(clip, cthresh=12, chroma=c.format.color_family != vs.GRAY, blockx=16, blocky=32) for clip in candidates]
 
     def select_frame(n: int, f: Sequence[vs.VideoFrame]) -> vs.VideoNode:
         for i in range(len(combed_flags) - 1):  # skip deint until end
@@ -67,7 +67,7 @@ def FieldMatch(c: vs.VideoNode) -> vs.VideoNode:
                 return candidates[i]
         return candidates[-1]  # fallback to deint if all are combed
 
-    return core.std.FrameEval(cc, eval=lambda n: select_frame(n, [cf.get_frame(n) for cf in combed_flags]))
+    return core.std.FrameEval(cc, eval=select_frame, prop_src=combed_flags).std.SetFieldBased(0)
 
 
 # Field matching implementation based on:
@@ -145,4 +145,4 @@ def cFieldMatch(clip: vs.VideoNode, chroma: bool=False, vinverse: bool=False) ->
             return out_clips[0]   # current match (c)
 
     # Per-frame selection using computed metrics
-    return core.std.FrameEval(clip, eval=select, prop_src=prop_clips)
+    return core.std.FrameEval(clip, eval=select, prop_src=prop_clips).std.SetFieldBased(0)

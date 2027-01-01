@@ -866,12 +866,20 @@ def _build_pp_clip(source: vs.VideoNode, omode: str, tools: Optional[Mapping[str
     fmt  = source.format
     bits = fmt.bits_per_sample
     if fmt.sample_type == vs.FLOAT:
-        # srestore is integer-only and would compute 1 << 31 here.
         neutral, peak = 0.5, 1.0
     else:
         neutral, peak = 1 << (bits - 1), (1 << bits) - 1
 
+    # MakeDiff centers float differences on 0
+    is_float     = fmt.sample_type == vs.FLOAT
+    diff_neutral = 0 if is_float else neutral
+
     EXPR = get_expr(tools)
+
+    def _blend_mask(q1: vs.VideoNode, q2: vs.VideoNode) -> vs.VideoNode:
+        squares = f'x {diff_neutral} - dup * dup y {diff_neutral} - dup * + / {peak} *'
+        # 0 / 0 would stay a NaN in float
+        return EXPR([q1, q2], expr=[f'x abs y abs + 0 = 0 {squares} ?' if is_float else squares, ''])
 
     sourceDuplicate = source.std.DuplicateFrames(frames=[0])
     sourceTrim1     = source.std.Trim(first=1)
@@ -896,16 +904,19 @@ def _build_pp_clip(source: vs.VideoNode, omode: str, tools: Optional[Mapping[str
         qmask2 = core.std.MakeDiff(
             unblend2.std.Convolution(matrix=[1, 1, 1, 1, 0, 1, 1, 1, 1], planes=[0]),
             unblend2, planes=[0])
-        bmask = EXPR([qmask1, qmask2],
-                     expr=[f'x {neutral} - dup * dup y {neutral} - dup * + / {peak} *', ''])
+        bmask = _blend_mask(qmask1, qmask2)
         return core.std.MaskedMerge(unblend1, unblend2,
                                     bmask.std.Convolution(matrix=matrix, planes=[0]),
                                     first_plane=True)
 
     diffm = core.std.MakeDiff(sourceDuplicate, source, planes=[0]).std.Maximum(planes=[0])
-    dexpr = ('x 2 * y < x {i} < and 0 y 2 * x < y {i} < and {peak} x x y + / {j} * {k} + ? ?'
-             .format(i=scale_value(4, 8, bits), peak=peak,
-                     j=scale_value(200, 8, bits), k=scale_value(28, 8, bits)))
+    if is_float:
+        # the values an 8 bit MakeDiff has on a 0-1 scale; 1.0 of float luma are 219 steps
+        diffm = EXPR(diffm, expr=['x 219 * 128 + 255 /', ''])
+        i, j, k = 4 / 255, 200 / 255, 28 / 255
+    else:
+        i, j, k = (scale_value(v, 8, bits) for v in (4, 200, 28))
+    dexpr = f'x 2 * y < x {i} < and 0 y 2 * x < y {i} < and {peak} x x y + / {j} * {k} + ? ?'
     dmask = EXPR([diffm, diffm.std.Trim(first=2)], expr=[dexpr, ''])
 
     if omode == 'pp1':
@@ -922,8 +933,7 @@ def _build_pp_clip(source: vs.VideoNode, omode: str, tools: Optional[Mapping[str
         qmask2 = core.std.MakeDiff(
             unblend2.std.Convolution(matrix=[1, 1, 1, 1, 0, 1, 1, 1, 1], planes=[0]),
             unblend2, planes=[0])
-        bmask = EXPR([qmask1, qmask2],
-                     expr=[f'x {neutral} - dup * dup y {neutral} - dup * + / {peak} *', ''])
+        bmask = _blend_mask(qmask1, qmask2)
         pmask = EXPR([dmask, bmask],
                      expr=[f'y 0 > y {peak} < and x 0 = x {peak} = or and x y ?', ''])
         fin = core.std.MaskedMerge(unblend1, unblend2,
@@ -1073,6 +1083,10 @@ def deblendS(
         raise vs.Error("deblendS: 'dclip' is not a clip")
     elif dclip.format is None or dclip.format.color_family != vs.YUV:
         raise vs.Error("deblendS: 'dclip' must be a YUV clip with fixed format")
+
+    min_frames = 5 if bom else 4
+    if clip.num_frames < min_frames or dclip.num_frames < min_frames:
+        raise vs.Error(f"deblendS: the clip must have at least {min_frames} frames")
 
     # Apply spatial-only denoise to dclip if requested.
     # This happens after the dclip=None fallback so denoise="RemoveGrain"

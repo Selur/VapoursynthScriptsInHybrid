@@ -176,8 +176,8 @@ def nnedi3_resample(input: vs.VideoNode, target_width: Optional[int] = None, tar
     hIsScale = hScale != 1
     vIsScale = vScale != 1
     isScale = hIsScale or vIsScale
-    hResample = hIsScale or int(src_left) != src_left or int(src_right) != src_right
-    vResample = vIsScale or int(src_top) != src_top or int(src_bottom) != src_bottom
+    hResample = hIsScale or src_left != 0 or src_right != 0
+    vResample = vIsScale or src_top != 0 or src_bottom != 0
     resample = hResample or vResample
     hReSubS = dHSubS != sHSubS
     vReSubS = dVSubS != sVSubS
@@ -205,6 +205,8 @@ def nnedi3_resample(input: vs.VideoNode, target_width: Optional[int] = None, tar
     # Color space conversion before scaling
     if scaleInGRAY and sIsYUV:
         if mats != matd:
+            if sIsSubS:  # fmtc.matrix takes 4:4:4 only
+                last = core.fmtc.resample(last, kernel='spline36' if chromak_up == 'nnedi3' else chromak_up, taps=chromak_up_taps, a1=chromak_up_a1, a2=chromak_up_a2, css="444", fulls=fulls, cplaces=cplaces)
             last = core.fmtc.matrix(last, mats=mats, matd=matd, fulls=fulls, fulld=fulld, col_fam=vs.GRAY, singleout=0)
         last = core.std.ShufflePlanes(last, [0], vs.GRAY)
     elif scaleInGRAY and sIsRGB:
@@ -257,7 +259,7 @@ def nnedi3_resample(input: vs.VideoNode, target_width: Optional[int] = None, tar
         U = core.std.ShufflePlanes(last, [1], vs.GRAY)
         V = core.std.ShufflePlanes(last, [2], vs.GRAY)
         # Scale Y
-        Y = nnedi3_resample_kernel(Y, target_width, target_height, src_left, src_top, src_width, src_height, scale_thr, nsize, nns, qual, etype, pscrn, opt, int16_prescreener, int16_predictor, exp, kernel, taps, a1, a2, mode=mode, device=device, tools=tools)
+        Y = nnedi3_resample_kernel(Y, target_width, target_height, src_left, src_top, src_width, src_height, scale_thr, nsize, nns, qual, etype, pscrn, opt, int16_prescreener, int16_predictor, exp, kernel, taps, a1, a2, invks, invkstaps, mode=mode, device=device, tools=tools)
         # Scale UV
         dCw = target_width // dHSubS
         dCh = target_height // dVSubS
@@ -265,8 +267,8 @@ def nnedi3_resample(input: vs.VideoNode, target_width: Optional[int] = None, tar
         dCsy = ((src_top - sVCPlace) * vScale + dVCPlace) / vScale / sVSubS
         dCsw = src_width / sHSubS
         dCsh = src_height / sVSubS
-        U = nnedi3_resample_kernel(U, dCw, dCh, dCsx, dCsy, dCsw, dCsh, scale_thr, nsize, nns, qual, etype, pscrn, opt, int16_prescreener, int16_predictor, exp, kernel, taps, a1, a2, mode=mode, device=device, tools=tools)
-        V = nnedi3_resample_kernel(V, dCw, dCh, dCsx, dCsy, dCsw, dCsh, scale_thr, nsize, nns, qual, etype, pscrn, opt, int16_prescreener, int16_predictor, exp, kernel, taps, a1, a2, mode=mode, device=device, tools=tools)
+        U = nnedi3_resample_kernel(U, dCw, dCh, dCsx, dCsy, dCsw, dCsh, scale_thr, nsize, nns, qual, etype, pscrn, opt, int16_prescreener, int16_predictor, exp, kernel, taps, a1, a2, invks, invkstaps, mode=mode, device=device, tools=tools)
+        V = nnedi3_resample_kernel(V, dCw, dCh, dCsx, dCsy, dCsw, dCsh, scale_thr, nsize, nns, qual, etype, pscrn, opt, int16_prescreener, int16_predictor, exp, kernel, taps, a1, a2, invks, invkstaps, mode=mode, device=device, tools=tools)
         # Merge planes
         last = core.std.ShufflePlanes([Y, U, V], [0, 0, 0], last.format.color_family)
     
@@ -275,7 +277,7 @@ def nnedi3_resample(input: vs.VideoNode, target_width: Optional[int] = None, tar
         dCw = target_width // dHSubS
         dCh = target_height // dVSubS
         last = _depth(last, dbitPS, fulls, fulld)
-        blkUV = core.std.BlankClip(last, dCw, dCh, color=[1 << (dbitPS - 1)])
+        blkUV = core.std.BlankClip(last, dCw, dCh, color=[0.0 if dFormat.sample_type == vs.FLOAT else 1 << (dbitPS - 1)])
         last = core.std.ShufflePlanes([last, blkUV, blkUV], [0, 0, 0], dColorFamily)
     elif scaleInGRAY and dIsRGB:
         last = _depth(last, dbitPS, fulls, fulld)
@@ -351,10 +353,10 @@ def nnedi3_resample_kernel(input: vs.VideoNode, target_width: Optional[int] = No
     hIsScale = hScale != 1
     vIsScale = vScale != 1
     isScale = hIsScale or vIsScale
-    hResample = hIsScale or int(src_left) != src_left or int(src_right) != src_right
-    vResample = vIsScale or int(src_top) != src_top or int(src_bottom) != src_bottom
+    hResample = hIsScale or src_left != 0 or src_right != 0
+    vResample = vIsScale or src_top != 0 or src_bottom != 0
     resample = hResample or vResample
-    
+
     # Scaling
     last = input
     

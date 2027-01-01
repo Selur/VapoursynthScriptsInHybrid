@@ -80,7 +80,7 @@ def LUTDeCrawl(input: vs.VideoNode, ythresh: float = 10, cthresh: float = 10, ma
     cthresh = scale(cthresh, peak)
     maxdiff = scale(maxdiff, peak)
 
-    input_minus = input.std.DuplicateFrames(frames=[0])
+    input_minus = input.std.DuplicateFrames(frames=[0]).std.Trim(last=input.num_frames - 1)
     input_plus = input.std.Trim(first=1) + input.std.Trim(first=input.num_frames - 1)
 
     input_y = GetPlane(input, 0)

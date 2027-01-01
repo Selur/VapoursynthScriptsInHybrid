@@ -9,7 +9,11 @@ from helpers import NNEDI3, get_expr, get_rg
 core = vs.core
 
 def CQTGMC(clip: vs.VideoNode, Sharpness: float=0.25, thSAD1: int=192, thSAD2: int=320, thSAD3: int=128, thSAD4: int=320, tff: bool=True, openCL: bool=False, boxed: bool=False) -> vs.VideoNode:
-  
+    # the _FieldBased flag wins over tff, the interpolators read it, too
+    field_based = clip.get_frame(0).props.get('_FieldBased')
+    if field_based in (1, 2):
+        tff = field_based == 2
+
     # pad to mod64
     pHeight = (clip.height + 63) & ~63
     pWidth = (clip.width + 63) & ~63
@@ -28,11 +32,12 @@ def CQTGMC(clip: vs.VideoNode, Sharpness: float=0.25, thSAD1: int=192, thSAD2: i
     denoised = RG(clip=bobbed, mode=12)
     if boxed:
         if hasattr(core,'vszip'):
-          denoised = core.vszip.BoxBlur(clip=denoised, planes=[0, 1, 2])
+          denoised = core.vszip.BoxBlur(clip=denoised)
         else:
-          denoised = core.std.BoxBlur(clip=denoised, planes=[0, 1, 2])
+          denoised = core.std.BoxBlur(clip=denoised)
     else:
-        denoised = core.fmtc.resample(clip=denoised, kernel="gauss", w=denoised.width, h=denoised.height+0.0001, scaleh=denoised.width+0.0001, interlaced=False)
+        # the slightly larger source window makes fmtconv filter although the size stays the same
+        denoised = core.fmtc.resample(clip=denoised, kernel="gauss", w=denoised.width, h=denoised.height, sw=denoised.width+0.0001, sh=denoised.height+0.0001, interlaced=False)
         denoised = core.resize.Bicubic(clip=denoised, format=bobbed.format, dither_type="error_diffusion")
     denoised = core.std.Merge(clipa=denoised, clipb=bobbed, weight=0.25)
     
@@ -68,7 +73,7 @@ def CQTGMC(clip: vs.VideoNode, Sharpness: float=0.25, thSAD1: int=192, thSAD2: i
     csuper = MV.Super(clip=srchClip, blksize=8, overlap=4)
     bVec1 = MV.Analyse(super=csuper, isb=True, overlap=4, delta=1)
     fVec1 = MV.Analyse(super=csuper, isb=False, overlap=4, delta=1)
-    csuper = MV.Super(clip=bobbed, levels=1)
+    csuper = MV.Super(clip=bobbed, levels=1, blksize=8, overlap=4)
     bComp1 = MV.Compensate(clip=bobbed, super=csuper, vectors=bVec1, thsad=thSAD3)
     fComp1 = MV.Compensate(clip=bobbed, super=csuper, vectors=fVec1, thsad=thSAD3)
     
@@ -80,7 +85,7 @@ def CQTGMC(clip: vs.VideoNode, Sharpness: float=0.25, thSAD1: int=192, thSAD2: i
     ]) 
     
     weaved = core.std.DoubleWeave(clip=Inter)[::2]
-    csuper = MV.Super(clip=weaved, levels=1, blksize=8, overlap=0)
+    csuper = MV.Super(clip=weaved, levels=1, blksize=8, overlap=4)
     
     bComp1 = MV.Compensate(clip=weaved, super=csuper, vectors=bVec1, thsad=thSAD4)
     fComp1 = MV.Compensate(clip=weaved, super=csuper, vectors=fVec1, thsad=thSAD4)
@@ -94,13 +99,13 @@ def CQTGMC(clip: vs.VideoNode, Sharpness: float=0.25, thSAD1: int=192, thSAD2: i
     sharpen = core.std.MergeDiff(degrained, core.std.MakeDiff(degrained, RG(degrained, mode=20)))
     sharpen = mt_clamp(sharpen, tMax, tMin, Sharpness, Sharpness, [0])
     
-    csuper = MV.Super(sharpen, levels=1, blksize=8, overlap=0)
+    csuper = MV.Super(sharpen, levels=1, blksize=8, overlap=4)
     degrained = MV.Degrain1(clip=degrained, super=csuper, mvbw=bVec1, mvfw=fVec1, thsad=thSAD1, centre_from_clip=True)
     
     # Crop back to the original dimensions
     degrained = core.std.Crop(degrained, left=0, top=0, right=pWidth - clip.width, bottom=pHeight - clip.height)
     
-    return degrained
+    return degrained.std.SetFieldBased(0)
 
 def Padding(input: vs.VideoNode, top: int=0, bottom: int=0, left: int=0, right: int=0, color: Optional[Sequence[int]] = None) -> vs.VideoNode:
     return input.std.AddBorders(left=left, right=right, top=top, bottom=bottom, color=color or [0] * input.format.num_planes)

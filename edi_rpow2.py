@@ -24,6 +24,12 @@ def edi_rpow2(clip: vs.VideoNode, rfactor: int, correct_shift: str = "fmtconv", 
     if correct_shift not in [None, "fmtconv", "zimg"]:
         raise ValueError('correct_shift must be None, "fmtconv" or "zimg"')
 
+    # Transposed 4:1:1 and 4:1:0 are formats not every implementation handles right, so their planes are doubled one by one
+    if clip.format.subsampling_w > 1 or clip.format.subsampling_h > 1:
+        planes = [edi_rpow2(core.std.ShufflePlanes(clip, p, vs.GRAY), rfactor, None, edi) for p in range(clip.format.num_planes)]
+        clip = core.std.ShufflePlanes(planes, planes=[0, 0, 0], colorfamily=clip.format.color_family)
+        return correct_edi_shift(clip, rfactor=rfactor, plugin=correct_shift) if correct_shift else clip
+
     # Horizontal upscale via transpose
     clip = core.std.Transpose(clip)
     for _ in range(steps):
@@ -53,30 +59,28 @@ def correct_edi_shift(clip: vs.VideoNode, rfactor: int, plugin: str) -> vs.Video
             clip = core.fmtc.resample(clip=clip, sx=shift, sy=shift)
         else:
             clip = core.fmtc.resample(clip=clip, sx=shift, sy=shift, planes=[3, 2, 2])
-            clip = core.fmtc.resample(clip=clip, sx=shift, sy=shift * 2, planes=[2, 3, 3])
+            clip = core.fmtc.resample(clip=clip, sx=shift, sy=shift * (1 << clip.format.subsampling_h), planes=[2, 3, 3])
         if bits != 16:
             clip = core.fmtc.bitdepth(clip=clip, bits=bits)
 
     elif plugin == "zimg":
+        flagged = clip
+        clip = clip.std.SetFieldBased(0)  # shifted as a frame, not per field
         if clip.format.subsampling_h == 0:
-            clip = core.z.Subresize(
-                clip=clip,
-                resample_filter="spline36",
-                width=clip.width,
-                height=clip.height,
-                shift_w=shift,
-                shift_h=shift
-            )
+            clip = core.resize.Spline36(clip, src_left=shift, src_top=shift)
         else:
+            # The chroma planes are shifted in their own pixels
+            shift_w = shift / (1 << clip.format.subsampling_w)
             Y = core.std.ShufflePlanes(clips=clip, planes=0, colorfamily=vs.GRAY)
             U = core.std.ShufflePlanes(clips=clip, planes=1, colorfamily=vs.GRAY)
             V = core.std.ShufflePlanes(clips=clip, planes=2, colorfamily=vs.GRAY)
 
-            Y = core.z.Subresize(Y, "spline36", clip.width, clip.height, shift_w=shift,     shift_h=shift)
-            U = core.z.Subresize(U, "spline36", clip.width, clip.height, shift_w=shift / 2, shift_h=shift)
-            V = core.z.Subresize(V, "spline36", clip.width, clip.height, shift_w=shift / 2, shift_h=shift)
+            Y = core.resize.Spline36(Y, src_left=shift,   src_top=shift)
+            U = core.resize.Spline36(U, src_left=shift_w, src_top=shift)
+            V = core.resize.Spline36(V, src_left=shift_w, src_top=shift)
 
             clip = core.std.ShufflePlanes([Y, U, V], planes=[0, 0, 0], colorfamily=vs.YUV)
+        clip = core.std.CopyFrameProps(clip, flagged)
 
     return clip
 

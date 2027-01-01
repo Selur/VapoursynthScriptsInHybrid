@@ -386,8 +386,8 @@ def QTGMC(
             # The interpolators read the flag, so an interlaced clip without it gets it from TFF
             if InputType == 0:
                 Input = Input.std.SetFieldBased(value=2 if TFF else 1)
-        elif TFF is None:
-            TFF = field_based == 2
+        else:
+            TFF = field_based == 2  # the flag wins over TFF
 
     is_gray = Input.format.color_family == vs.GRAY
 
@@ -618,11 +618,7 @@ def QTGMC(
     h = Input.height
 
     # The input is progressive for InputType 1 to 3: clear the _FieldBased flag, otherwise the filters would follow it (resizing per field,
-    # ignoring the reversal for mode 3). Modes 2/3 take the field order from the flag first (it wins over TFF)
-    if InputType >= 2:
-        with Input.get_frame(0) as f:
-            if (field_based := f.props.get('_FieldBased')) in [1, 2]:
-                TFF = field_based == 2
+    # ignoring the reversal for mode 3). TFF already holds the field order of the flag
     if InputType >= 1:
         Input = Input.std.SetFieldBased(value=0)
 
@@ -1519,13 +1515,23 @@ def QTGMC_ApplySourceMatch(
     # "temporal similarity" of the error from frame to frame, i.e. S = average over all pixels of [neighbor frame error / current frame error] . Decreasing
     # S will make the result sharper, sensible range is about -0.25 to 1.0. Empirically, S=0.5 is effective [will do deeper analysis later]
     MV = get_mv(tools)
+
+    def reweave(clip: vs.VideoNode) -> vs.VideoNode:
+        # Progressive input with an odd frame count is padded with its last frame, like Source
+        padded = clip + clip[-1] if clip.num_frames % 2 else clip
+        return Weave(padded.std.SeparateFields(tff=TFF).std.SelectEvery(cycle=4, offsets=[0, 3]), tff=TFF)
+
+    def trim(clip: vs.VideoNode) -> vs.VideoNode:
+        # Drops the padding frame again, the motion vectors do not have it
+        return clip[:Deinterlace.num_frames] if clip.num_frames > Deinterlace.num_frames else clip
+
     errorTemporalSimilarity = 0.5  # S in formula described above
     errorAdjust1 = [1.0, 2.0 / (1.0 + errorTemporalSimilarity), 8.0 / (3.0 + 5.0 * errorTemporalSimilarity)][MatchTR1]
     EXPR = get_expr(tools)
     if SourceMatch < 1 or InputType == 1:
         match1Clip = Deinterlace
     else:
-        match1Clip = Weave(Deinterlace.std.SeparateFields(tff=TFF).std.SelectEvery(cycle=4, offsets=[0, 3]), tff=TFF)
+        match1Clip = reweave(Deinterlace)
     if SourceMatch < 1 or MatchTR1 <= 0:
         match1Update = Source
     else:
@@ -1545,6 +1551,7 @@ def QTGMC_ApplySourceMatch(
             opencl=opencl,
             device=device,
         tools=tools)
+        match1Edi = trim(match1Edi)
         if MatchTR1 > 0:
             match1Super = MV.Super(match1Edi, **super_args)
             match1Degrain1 = MV.Degrain1(match1Edi, match1Super, bVec1, fVec1, thsad=ThSAD1, thscd1=ThSCD1, thscd2=ThSCD2)
@@ -1575,7 +1582,7 @@ def QTGMC_ApplySourceMatch(
     if SourceMatch < 2 or InputType == 1:
         match2Clip = match1Shp
     else:
-        match2Clip = Weave(match1Shp.std.SeparateFields(tff=TFF).std.SelectEvery(cycle=4, offsets=[0, 3]), tff=TFF)
+        match2Clip = reweave(match1Shp)
     if SourceMatch > 1:
         match2Diff = core.std.MakeDiff(Source, match2Clip)
         match2Edi = QTGMC_Interpolate(
@@ -1592,6 +1599,7 @@ def QTGMC_ApplySourceMatch(
             opencl=opencl,
             device=device,
         tools=tools)
+        match2Edi = trim(match2Edi)
         if MatchTR2 > 0:
             match2Super = MV.Super(match2Edi, **super_args)
             match2Degrain1 = MV.Degrain1(match2Edi, match2Super, bVec1, fVec1, thsad=ThSAD1, thscd1=ThSCD1, thscd2=ThSCD2)

@@ -126,16 +126,24 @@ def analyse(clip: vs.VideoNode, log: str, segments: int = 5, length: int = 300) 
   """Field match and bob 'segments' parts of 'length' frames with both field orders; segments=0 analyses the whole clip."""
   if not isinstance(clip, vs.VideoNode):
     raise vs.Error('interlaceAnalysis.analyse: clip must be a VideoNode')
+  if clip.num_frames < 2:
+    raise vs.Error('interlaceAnalysis.analyse: clip must have at least 2 frames')
   length = max(1, length)
   frames = clip.num_frames
   starts: list[int] = []
   if segments > 0 and segments * length < frames:
     starts = _segmentStarts(frames, segments, length)
 
-  # VFM, VDecimate and the vector masks take 8 bit YUV
+  # VFM, VDecimate and the vector masks take 8 bit YUV, but neither 4:1:1 nor 4:1:0
   work = clip
-  if clip.format.color_family != vs.YUV or clip.format.bits_per_sample != 8 or clip.format.sample_type != vs.INTEGER:
-    work = core.resize.Point(clip, format=vs.YUV420P8, matrix_s='709' if clip.format.color_family == vs.RGB else None,
+  wide = clip.format.subsampling_w > 1
+  if wide or clip.format.color_family != vs.YUV or clip.format.bits_per_sample != 8 or clip.format.sample_type != vs.INTEGER:
+    target = vs.YUV422P8 if wide and clip.format.subsampling_h == 0 else vs.YUV420P8
+    # the target needs an even width and whole chroma lines per field already for the conversion
+    right, bottom = clip.width % 2, clip.height % (4 if target == vs.YUV420P8 else 2)
+    if right or bottom:
+      work = core.std.Crop(work, right=right, bottom=bottom)
+    work = core.resize.Point(work, format=target, matrix_s='709' if clip.format.color_family == vs.RGB else None,
                              dither_type='none')
   # bobbing needs whole chroma lines per field; dropping bottom lines keeps the field parity
   mod = 2 << work.format.subsampling_h

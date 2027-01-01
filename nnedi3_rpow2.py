@@ -47,7 +47,8 @@ def nnedi3_rpow2(clip: vs.VideoNode, rfactor: int = 2, width: Optional[int] = No
     if correct_shift:
         # Same shifts as edi_rpow2.correct_edi_shift, with the target size and kernel in one pass.
         shift = -(rfactor - 1) / 2
-        vshift = [shift, shift * 2, shift * 2] if last.format.subsampling_h else shift
+        cshift = shift * (1 << last.format.subsampling_h)
+        vshift = [shift, cshift, cshift] if last.format.subsampling_h else shift
         last = core.fmtc.resample(last, w=width or last.width, h=height or last.height, kernel=kernel, sx=shift, sy=vshift)
         if last.format.id != clip.format.id:
             last = core.fmtc.bitdepth(last, bits=clip.format.bits_per_sample)
