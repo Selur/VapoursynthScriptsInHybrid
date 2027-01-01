@@ -12,6 +12,7 @@ from helpers import pick_tool, tool_function
 def RemoveDirt(input: vs.VideoNode, repmode: int=16, remgrainmode: int=17, limit: int=10, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
 
   RG = lambda function: tool_function(tools, 'rg', function)
+  num_planes = input.format.num_planes
   cleansed = RG('Clense')(input)
   sbegin = RG('ForwardClense')(input)
   send =  RG('BackwardClense')(input)
@@ -22,8 +23,8 @@ def RemoveDirt(input: vs.VideoNode, repmode: int=16, remgrainmode: int=17, limit
   else:
     # Fallback to rdvs.SCSelect
     scenechange = core.rdvs.SCSelect(input, sbegin, send, cleansed)
-  alt = RG('Repair')(scenechange, input, mode=[repmode,repmode,repmode])
-  restore = RG('Repair')(cleansed, input, mode=[repmode,repmode,repmode])
+  alt = RG('Repair')(scenechange, input, mode=[repmode] * num_planes)
+  restore = RG('Repair')(cleansed, input, mode=[repmode] * num_planes)
 
   if removedirt:
     # Use removedirt.RestoreMotionBlocks if available
@@ -31,10 +32,10 @@ def RemoveDirt(input: vs.VideoNode, repmode: int=16, remgrainmode: int=17, limit
   else:
     # Fallback to rdvs.RestoreMotionBlocks
     corrected = core.rdvs.RestoreMotionBlocks(cleansed, restore, neighbour=input, alternative=alt, gmthreshold=70, dist=1, dmode=2, noise=limit, noisy=12)
-  return RG('RemoveGrain')(corrected, mode=[remgrainmode,remgrainmode,remgrainmode])
+  return RG('RemoveGrain')(corrected, mode=[remgrainmode] * num_planes)
   
 def RemoveDirtMC(input: vs.VideoNode, limit: int=6, repmode: int=16, remgrainmode: int=17, block_size: int=8, block_over: int=4, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
-  quad = tool_function(tools, 'rg', 'RemoveGrain')(input, mode=[12,0,0])   # blurred luma only for the motion search, orig avs: mode=12, modeU=-1
+  quad = tool_function(tools, 'rg', 'RemoveGrain')(input, mode=[12,0,0][:input.format.num_planes])   # blurred luma only for the motion search, orig avs: mode=12, modeU=-1
   MV = get_mv(tools)
   #block size of MAnalyze, blksize 8 is much better for 720x576 noisy source than blksize=16 
   #block overlapping of MAnalyze 0! 2 or 4 is not good for my noisy b&w 8mm film source

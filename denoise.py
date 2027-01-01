@@ -212,9 +212,10 @@ def MCTemporalDenoise(i: vs.VideoNode, radius: Optional[int] = None, pfMode: int
         raise vs.Error("MCTemporalDenoise: 'p' must be the same format as input")
 
     isGray = (i.format.color_family == vs.GRAY)
+    isFLOAT = i.format.sample_type == vs.FLOAT
     bits = i.format.bits_per_sample
-    neutral = 1 << (bits - 1)
-    peak = (1 << bits) - 1
+    neutral = 0.0 if isFLOAT else 1 << (bits - 1)
+    peak = 1.0 if isFLOAT else (1 << bits) - 1
 
     ### DEFAULTS
     try:
@@ -281,10 +282,13 @@ def MCTemporalDenoise(i: vs.VideoNode, radius: Optional[int] = None, pfMode: int
     if MVsharp is None:
         MVsharp = [2, 2, 2, 1, 0][settings_num]
 
-    sigma *= peak / 255
-    limit = scale(limit, peak)
-    limit2 = scale(limit2, peak)
-    post *= peak / 255
+    # fft3dfilter takes sigma in levels of the clip, neo_fft and neo_fft3d take it on the 8-bit scale.
+    if (pfMode == 0 and p is None) or post > 0:
+        if pick_tool(tools, 'fft3d', ('neo_fft', 'neo_fft3d', 'fft3dfilter')) == 'fft3dfilter':
+            sigma *= peak / 255
+            post *= peak / 255
+    limit = scale(limit, peak) if limit > 0 else limit
+    limit2 = scale(limit2, peak) if limit2 > 0 else limit2
     ECthr = scale(ECthr, peak)
     planes = [0, 1, 2] if chroma and not isGray else [0]
 
@@ -454,7 +458,7 @@ def MCTemporalDenoise(i: vs.VideoNode, radius: Optional[int] = None, pfMode: int
             # SAD_m = core.std.Interleave([SAD_f6m, SAD_f5m, SAD_f4m, SAD_f3m, SAD_f2m, SAD_f1m, b, SAD_b1m, SAD_b2m, SAD_b3m, SAD_b4m, SAD_b5m, SAD_b6m])
 
         c = SCDetect(c, threshold=0.999, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools)
-        ttsm = zsmooth_namespace(tools, 'ttempsmooth', ('zsmooth', 'ttmpsm'), lambda name: name == 'ttmpsm' or hasattr(core, 'zsmooth'))
+        ttsm = zsmooth_namespace(tools, 'ttempsmooth', ('zsmooth', 'ttmpsm'))
         if ttsm:
           sm = getattr(core, ttsm).TTempSmooth(c, maxr=radius, thresh=[255], mdiff=[1], strength=radius + 1, scthresh=-1, fp=False, planes=planes)
         else:
@@ -511,12 +515,17 @@ def MCTemporalDenoise(i: vs.VideoNode, radius: Optional[int] = None, pfMode: int
     if stabilize:
         # mM = core.std.Merge(GetPlane(SAD_f1m, 0), GetPlane(SAD_b1m, 0)).std.Lut(function=lambda x: min(cround(x ** 1.6), peak))
         PREWITT = core.edgemasks.Prewitt if pick_tool(tools, 'edgemasks', ('edgemasks', 'std')) == 'edgemasks' else core.std.Prewitt
-        mE = PREWITT(GetPlane(smP, 0)).std.Lut(function=lambda x: min(cround(x ** 1.8), peak))
+        mE = PREWITT(GetPlane(smP, 0))
+        # x ** 1.8 on the 8-bit scale
+        if isFLOAT:
+            mE = EXPR([mE], expr=['x 255 * 1.8 pow 255 / 1 min'])
+        else:
+            mE = mE.std.Lut(function=lambda x: min(cround((x * 255 / peak) ** 1.8 * peak / 255), peak))
         mE = getattr(mE, zsmooth_namespace(tools, 'median', ('zsmooth', 'std')) or 'std').Median()
         mE = mE.std.Inflate()
         # mF = core.std.Expr([mM, mE], expr=['x y max']).std.Convolution(matrix=[1, 1, 1, 1, 1, 1, 1, 1, 1])
         mF = mE.std.Convolution(matrix=[1, 1, 1, 1, 1, 1, 1, 1, 1])
-        ttsm = zsmooth_namespace(tools, 'ttempsmooth', ('zsmooth', 'ttmpsm'), lambda name: name == 'ttmpsm' or hasattr(core, 'zsmooth'))
+        ttsm = zsmooth_namespace(tools, 'ttempsmooth', ('zsmooth', 'ttmpsm'))
         if ttsm:
           import misc
           smP = SCDetect(smP, threshold=0.12, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools)
@@ -716,13 +725,19 @@ def mClean(clip: vs.VideoNode, thSAD: int = 400, chroma: bool = True, sharp: flo
     noise_diff = core.std.MakeDiff(clean2, cy)
     EXPR = get_expr(tools)
     if rn:
-        import color
+        renoise = TM(noise_diff)
+        if outbits == 32:
+            # a float difference is centred at 0, Tweak would clip its negative half
+            renoise = EXPR([renoise], [f'x {1.008+0.00016*rn} *'])
+        else:
+            import color
+            renoise = color.Tweak(renoise, cont=1.008+0.00016*rn, tools=tools)
         expr = "x {a} < 0 x {b} > {p} 0 x {c} - {p} {a} {d} - / * - ? ?".format(a=32*i, b=45*i, c=35*i, d=65*i, p=peak)
-        clean1 = core.std.Merge(clean2, core.std.MergeDiff(clean2, color.Tweak(TM(noise_diff), cont=1.008+0.00016*rn, tools=tools)), 0.3+rn*0.035)
+        clean1 = core.std.Merge(clean2, core.std.MergeDiff(clean2, renoise), 0.3+rn*0.035)
         clean2 = core.std.MaskedMerge(clean2, clean1, EXPR([EXPR([clean, clean.std.Invert()], 'x y min')], [expr]))
 
     # Combining spatial detail enhancement with spatial noise reduction using prepared mask
-    noise_diff = noise_diff.std.Binarize().std.Invert()
+    noise_diff = noise_diff.std.Binarize(threshold=0 if outbits == 32 else 1 << (outbits - 1)).std.Invert()
     clean2 = core.std.MaskedMerge(clean2, clsharp if sharp else clean, EXPR([noise_diff, clean.std.Sobel()], 'x y max'))
 
     # Combining result of luma and chroma cleaning
@@ -769,56 +784,25 @@ def EZDenoise(
     out16 (bool): Convert clip to 16-bit depth before processing.
     """
     thSADC = thSAD if thSADC is None else thSADC
-    plane = 4 if chroma else 1
+    plane = 4 if chroma else 0
 
     if out16:
         clip = core.fmtc.bitdepth(clip, bits=16)
 
     MV = get_mv(tools)
-    super_clip = MV.Super(clip, pel=pel, chroma=chroma, hpad=blkSize, vpad=blkSize)
+    max_tr = MV.max_degrain_radius(clip)
+    if max_tr is not None and tr > max_tr:
+        warnings.warn(f'EZDenoise: tr={tr} exceeds the largest radius the motion vector plugin supports, using {max_tr}', stacklevel=2)
+        tr = max_tr
+    super_clip = MV.Super(clip, pel=pel, chroma=chroma, hpad=blkSize, vpad=blkSize, blksize=blkSize, overlap=overlap)
 
     # Analyse motion vectors for each delta up to tr
     mv_b = [MV.Analyse(super_clip, isb=True, delta=i, blksize=blkSize, overlap=overlap, chroma=chroma) for i in range(1, tr + 1)]
     mv_f = [MV.Analyse(super_clip, isb=False, delta=i, blksize=blkSize, overlap=overlap, chroma=chroma) for i in range(1, tr + 1)]
 
-    # Helper to create Degrain clip for a single frame
-    def degrain_clip(delta: int) -> vs.VideoNode:
-        if delta == 1:
-            return MV.Degrain1(clip, super_clip, mv_b[0], mv_f[0], thsad=thSAD, thsadc=thSADC, plane=plane)
-        elif delta == 2:
-            return MV.Degrain2(clip, super_clip,
-                                    mvbw = mv_b[0], mvfw = mv_f[0],
-                                    mvbw2 = mv_b[1], mvfw2 = mv_f[1],
-                                    thsad = thSAD, thsadc = thSADC, plane=plane)
-        else:  # delta >= 3
-            return MV.Degrain3(clip, super_clip,
-                                    mvbw = mv_b[0], mvfw = mv_f[0],
-                                    mvbw2 = mv_b[1], mvfw2 = mv_f[1],
-                                    mvbw3 = mv_b[2], mvfw3 = mv_f[2],
-                                    thsad = thSAD, thsadc = thSADC, plane=plane)
-
-    # If tr <= 3, just return degrain directly
-    if tr <= 3:
-        return degrain_clip(tr)
-
-    # For tr > 3, recursively merge additional frames
-    # Create interleaved Degrain1 frames for extra deltas
-    extra_clips = [degrain_clip(i+1) for i in range(tr)]
-    interleaved = core.std.Interleave(extra_clips)
-
-    def recursive_merge(start: vs.VideoNode = None, a: int = 2) -> vs.VideoNode:
-        if start is None:
-            start = core.std.Merge(core.std.SelectEvery(interleaved, tr, 0),
-                                   core.std.SelectEvery(interleaved, tr, 1), 0.5)
-        merge = core.std.Merge(start, core.std.SelectEvery(interleaved, tr, a), 1 / (a + 1))
-        a += 1
-        if a < tr:
-            return recursive_merge(start=merge, a=a)
-        else:
-            return merge
-
-    denoised = recursive_merge()
-    return denoised
+    # Degrain takes the vectors as backward, forward pairs from the nearest to the farthest frame
+    vectors = [v for pair in zip(mv_b, mv_f) for v in pair]
+    return MV.Degrain(clip, super_clip, *vectors, thsad=thSAD, thsadc=thSADC, plane=plane)
         
     
 ########################### HELPER FUNCTIONS ##########################

@@ -105,8 +105,9 @@ def HQDeringmod(
     is_gray = input.format.color_family == vs.GRAY
 
     bits = input.format.bits_per_sample
-    neutral = 1 << (bits - 1)
-    peak = (1 << bits) - 1
+    is_float = input.format.sample_type == vs.FLOAT
+    neutral = 0.0 if is_float else 1 << (bits - 1)
+    peak = 1.0 if is_float else (1 << bits) - 1
 
     plane_range = range(input.format.num_planes)
 

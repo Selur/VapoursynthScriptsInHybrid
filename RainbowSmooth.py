@@ -47,7 +47,7 @@ def derainbow(clip: vs.VideoNode, tools: Optional[Mapping[str, str]] = None) -> 
     post = clip[1:] + clip[-1]
 
     rainbowmask = EXPR(
-        [GetPlane(pre, 0), GetPlane(clip, 1), GetPlane(post, 0), GetPlane(pre, 1), GetPlane(clip, 2), GetPlane(post, 1)],
+        [GetPlane(pre, 1), GetPlane(clip, 1), GetPlane(post, 1), GetPlane(pre, 2), GetPlane(clip, 2), GetPlane(post, 2)],
         "x y - abs x z - abs + a b - abs a c - abs + + 20 / 5 pow 20 *"
     ).resize.Point(clip.width, clip.height)
 
@@ -61,7 +61,7 @@ def derainbow(clip: vs.VideoNode, tools: Optional[Mapping[str, str]] = None) -> 
 
     nnedi3 = NNEDI3(derainbow, field=2, nsize=4, nns=0, planes=[1, 2], tools=tools)
 
-    nnedi3_c = core.artyfox.Mean([nnedi3[::2], nnedi3[1::2]]) if pick_tool(tools, 'average', ('artyfox', 'average')) == 'artyfox' else core.average.Mean([nnedi3[::2], nnedi3[1::2]])
+    nnedi3_c = EXPR([nnedi3[::2], nnedi3[1::2]], ["", "x y + 2 /", "x y + 2 /"])
 
     return core.std.ShufflePlanes([derainbow, nnedi3_c], [0, 1, 2], vs.YUV)
 

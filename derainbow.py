@@ -6,7 +6,7 @@ import vapoursynth as vs
 
 core = vs.core
 
-from helpers import GetPlane, scale, bilateral_function, bilateral_port_args, get_expr, gpu_download, pick_tool, pick_zsmooth, zsmooth_namespace, tool_function
+from helpers import GetPlane, scale, bilateral_function, bilateral_port_args, get_expr, gpu_download, pick_tool, pick_zsmooth, run_at_16, zsmooth_namespace, tool_function
 
 try:
     from color import Tweak as _color_tweak  # type: ignore
@@ -70,14 +70,14 @@ def _bilateral(clip: vs.VideoNode, sigmaS: float = 3.0, sigmaR: float = 0.02, gp
                           candidates=_BILATERAL_PORTS + ("vszip", "bilateral"))
     # The GPU ports name the sigmas sigma_spatial/sigma_color, on the same scale as sigmaS/sigmaR.
     if namespace in _BILATERAL_PORTS:
-        # vsfeel takes 16 bit integer or float only; other integer depths run at 16 bit.
-        work = clip
+        def port(work: vs.VideoNode, **args: Any) -> vs.VideoNode:
+            return gpu_download(namespace, getattr(core, namespace).Bilateral(work, **args))
+
+        args = dict(sigma_spatial=sigmaS, sigma_color=sigmaR, **bilateral_port_args(namespace, sigmaS), **kwargs)
+        # vsfeel takes 16 bit integer or float only, vszipcu and vszipcl no 9-15 bit; other integer depths run at 16 bit.
         if namespace == 'vsfeel' and clip.format.sample_type == vs.INTEGER and clip.format.bits_per_sample != 16:
-            work = core.resize.Point(clip, format=clip.format.replace(bits_per_sample=16))
-        out = getattr(core, namespace).Bilateral(work, sigma_spatial=sigmaS, sigma_color=sigmaR,
-                                                 **bilateral_port_args(namespace, sigmaS), **kwargs)
-        out = gpu_download(namespace, out)
-        return out if work is clip else core.resize.Point(out, format=clip.format)
+            return core.resize.Point(port(core.resize.Point(clip, format=clip.format.replace(bits_per_sample=16)), **args), format=clip.format)
+        return run_at_16(port, clip, **args) if namespace in ('vszipcu', 'vszipcl') else port(clip, **args)
     if namespace is not None:
         return bilateral_function(namespace)(clip, sigmaS=sigmaS, sigmaR=sigmaR, **kwargs)
     raise RuntimeError(
@@ -310,6 +310,8 @@ def SRFComb(
     assert fmt is not None,             "SRFComb: clip must have a known format"
     assert fmt.color_family != vs.RGB,  "SRFComb: Planar YUV input only"
     assert fmt.color_family != vs.GRAY, "SRFComb: does not work with Greyscale video"
+    if fmt.bits_per_sample != 8 and hasattr(getattr(core, "vszip", None), "Checkmate"):
+        raise vs.Error("SRFComb: only 8 bit input is supported (vszip.Checkmate)")
 
     # Resolve field order from frame property when not explicitly given
     if tff is None:
@@ -563,6 +565,8 @@ def SRFComb2(
         raise ValueError("SRFComb2: YUV planar input required")
     if clip.format.num_planes == 1:
         raise ValueError("SRFComb2: greyscale input is not supported")
+    if clip.format.bits_per_sample != 8:
+        raise vs.Error("SRFComb2: only 8 bit input is supported (vszip.Checkmate)")
 
     # ------------------------------------------------------------------
     # Resolve defaults
@@ -866,7 +870,7 @@ def ChubbyRain2(c: vs.VideoNode, th: int = 10, radius: int = 10, show: bool = Fa
     cc = core.std.Convolution(c, matrix=[1, 2, 1], mode="v", divisor=4, planes=[0, 1, 2])
     cc = core.bifrost.Bifrost(cc, interlaced=False)
 
-    cnr4 = zsmooth_namespace(tools, 'cnr', ('zsmooth', 'cnr2'), lambda name: name == 'cnr2' or hasattr(core, 'zsmooth'))
+    cnr4 = zsmooth_namespace(tools, 'cnr', ('zsmooth', 'cnr2'))
     if cnr4:
         # Cnr4 and the TemporalSoften below both consume _SceneChangePrev/Next; Cnr2 did
         # the detection internally via scdthr=10.0, so reproduce that ~10% threshold here.
@@ -891,7 +895,7 @@ def ChubbyRain2(c: vs.VideoNode, th: int = 10, radius: int = 10, show: bool = Fa
         warnings.warn('tools: temporalsoften "focus2" cannot serve this call (radius 1 to 7), using the default order')
     if (tools or {}).get('temporalsoften') == 'focus2':
         soften_tools = {key: value for key, value in tools.items() if key != 'temporalsoften'}
-    soften = zsmooth_namespace(soften_tools, 'temporalsoften', ('zsmooth', 'focus'), lambda name: name == 'focus' or hasattr(core, 'zsmooth'))
+    soften = zsmooth_namespace(soften_tools, 'temporalsoften', ('zsmooth', 'focus'))
     if focus2:
         # focus2 reads _SceneChangePrev/Next whenever scenechange > 0; the Cnr2 path above sets none
         if not cnr4:

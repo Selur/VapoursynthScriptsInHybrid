@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Union
 from helpers import scale_value, cround, m4, DitherLumaRebuild, KNLMeansCL, NLMeans, DFTTest, get_expr, get_rg, pick_tool, zsmooth_namespace, tool_function, get_tcanny
 from misc import get_mv, MinBlur
 from color import LimitFilter
+from gaussblur import GaussBlur
 from sharpen import ContraSharpening
 
 def _boxblur_fn(tools: Optional[Mapping[str, str]] = None) -> Callable[..., vs.VideoNode]:
@@ -69,17 +70,18 @@ def STPresso(
     back = scale_value(back, 8, bits)
 
     # float samples: the steps are fractions, rounding to whole numbers would break them
-    step = scale_value(1, 8, bits) if isFLOAT else 1
+    unit = scale_value(1, 8, bits)
+    step = unit if isFLOAT else 1
     whole = (lambda value: value) if isFLOAT else cround
     LIM = whole(limit * 100 / bias - step) if limit > 0 else whole(scale_value(100 / bias, 8, bits))
     TLIM = whole(tlimit * 100 / tbias - step) if tlimit > 0 else whole(scale_value(100 / tbias, 8, bits))
 
     if limit < 0:
-        expr = f'x y - abs {LIM} < x x {step} x y - dup abs / * - ?'
+        expr = f'x y - abs {LIM} < x x {unit} x y - dup abs / * - ?'
     else:
         expr = f'x y - abs {scale_value(1, 8, bits)} < x x {LIM} + y < x {limit} + x {LIM} - y > x {limit} - x {100 - bias} * y {bias} * + 100 / ? ? ?'
     if tlimit < 0:
-        texpr = f'x y - abs {TLIM} < x x {step} x y - dup abs / * - ?'
+        texpr = f'x y - abs {TLIM} < x x {unit} x y - dup abs / * - ?'
     else:
         texpr = f'x y - abs {scale_value(1, 8, bits)} < x x {TLIM} + y < x {tlimit} + x {TLIM} - y > x {tlimit} - x {100 - tbias} * y {tbias} * + 100 / ? ? ?'
 
@@ -270,7 +272,7 @@ def TemporalDegrain(          \
 
     # First MV-denoising stage. Usually here's some temporal-medianfiltering
     # going on. For simplicity, we just use MVDegrain.
-    inpSuper = MV.Super(inpClip, pel=2, levels=1, blksize=blockSize, overlap=overlapValue)
+    inpSuper = MV.Super(inpClip, pel=pel, levels=1, blksize=blockSize, overlap=overlapValue)
     if degrain == 3:
         nr1 = MV.Degrain3(inpClip, inpSuper, bvec1, fvec1, bvec2, fvec2\
             , bvec3, fvec3, thsad=thrDegrain1, limit=maxPxChange)
@@ -288,7 +290,7 @@ def TemporalDegrain(          \
     nr1X = core.std.MakeDiff(inpClip, dd, planes=0)
 
     # Second MV-denoising stage
-    nr1x_super = MV.Super(nr1X, pel=2, levels=1, blksize=blockSize, overlap=overlapValue)
+    nr1x_super = MV.Super(nr1X, pel=pel, levels=1, blksize=blockSize, overlap=overlapValue)
 
     if degrain == 3:
         nr2 = MV.Degrain3(nr1X, nr1x_super, bvec1, fvec1, bvec2, fvec2\
@@ -720,7 +722,7 @@ def TemporalDegrain2(clip: vs.VideoNode, degrainTR: int = 1, degrainPlane: int =
         fft3d = tool_function(tools, 'fft3d', 'FFT3D', None if postFFT == 1 else ('fft3dfilter', 'neo_fft'))
         dnWindow =fft3d(noiseWindow, sigma=postSigma, planes=fPlane, bt=postTD, ncpu=fftThreads, bw=postBlkSize, bh=postBlkSize)
     else:
-        dnWindow = RG(noiseWindow, mode=1)
+        dnWindow = RG(noiseWindow, mode=[1 if p in fPlane else 0 for p in range(clip.format.num_planes)])
     
     if postTR > 0:
         dnWindow = dnWindow[postTR::postTD]
@@ -744,8 +746,7 @@ def _sharpen(clip: vs.VideoNode, strength: float, planes: Optional[Union[int, Se
     if (TCANNY := get_tcanny(tools)) is not None:
       blur = TCANNY(clip, sigma=strength, mode=-1, planes=planes)
     else:
-      radius = max(1, round(strength * 1.5))
-      blur = _boxblur_fn(tools)(clip, planes=planes, hradius=radius, hpasses=3, vradius=radius, vpasses=3)
+      blur = GaussBlur(clip, sigma=strength, planes=planes, tools=tools)
     EXPR = get_expr(tools)
     return EXPR([clip, blur], "x x + y -")
 
@@ -800,8 +801,7 @@ def mcdegrainsharp(clip: vs.VideoNode, frames: int = 2, bblur: float = 0.3, csha
     if (TCANNY := get_tcanny(tools)) is not None:
         c2 = TCANNY(clip, sigma=bblur, mode=-1, planes=planes)
     else:
-        radius = max(1, round(bblur * 1.5))
-        c2 = _boxblur_fn(tools)(clip, planes=planes, hradius=radius, hpasses=3, vradius=radius, vpasses=3)
+        c2 = GaussBlur(clip, sigma=bblur, planes=planes, tools=tools)
 
     MV = get_mv(tools)
     if bsrch is True:

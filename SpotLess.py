@@ -2,7 +2,7 @@ from __future__ import annotations
 import vapoursynth as vs
 core = vs.core
 from misc import get_mv, SCDetect
-from helpers import GetPlane, get_expr, tool_function, zsmooth_namespace
+from helpers import GetPlane, get_expr, is_limited_range, tool_function, zsmooth_namespace
 
 """
 SpotDelta (Spotless + Delta Restore) – VapourSynth Port
@@ -137,11 +137,14 @@ def _exaggerated_chroma_diff(source: vs.VideoNode,
     Diff clip where luma is a plain MakeDiff and chroma differences are
     amplified 3x, making colour artefacts clearly visible.
     """
+    diff1 = core.std.MakeDiff(source, filtered)
+    if source.format.sample_type == vs.FLOAT:
+        # float differences are centred at 0; luma gets mid-grey as its neutral value, like the integer formats
+        return _expr_fn(tools=tools)([diff1], ['x 0.5 + 0 max 1 min'] + ['x 3 * -0.5 max 0.5 min'] * 2)
+
     bits = source.format.bits_per_sample
     mid  = 1 << (bits - 1)
     peak = (1 << bits) - 1
-
-    diff1 = core.std.MakeDiff(source, filtered)
 
     def _boost_chroma(base: vs.VideoNode, addend: vs.VideoNode) -> vs.VideoNode:
         """Add addend chroma onto base chroma (+mid offset); luma untouched."""
@@ -469,6 +472,19 @@ def _shift_clip(clip: vs.VideoNode, k: int) -> vs.VideoNode:
     return clip
 
 
+def _mirror_ends(clip: vs.VideoNode, count: int, start: bool, end: bool) -> vs.VideoNode:
+    """Add count frames mirrored around the first and/or last frame, which is not repeated itself."""
+    if (start or end) and clip.num_frames <= count:
+        raise vs.Error(f'SpotLess: mStart and mEnd need more than radT ({count}) frames')
+    n = clip.num_frames
+    padded = clip
+    if start:
+        padded = core.std.Reverse(clip[1:count + 1]) + padded
+    if end:
+        padded = padded + core.std.Reverse(clip[n - 1 - count:n - 1])
+    return padded
+
+
 def _scene_distances(scenes: vs.VideoNode, radT: int, first: int, last: int) -> vs.VideoNode:
     """Store the distance (< radT) to the first/last frame of the scene in _SpotLessSceneP/Q, -1 = farther; frames outside first..last count as no cut."""
     back = [_shift_clip(scenes, -k) for k in range(radT)]
@@ -601,10 +617,20 @@ tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
         rblksize = rblksize or ablksize
         rsearch  = asearch if rsearch is None else rsearch
         roverlap = rblksize // 2 if roverlap is None else roverlap
+        kw2 = dict(blksize=rblksize, overlap=roverlap,
+                   search=rsearch, truemotion=truemotion, chroma=chroma)
+    # mvutensils pads every super for the refine grid too
+    recalculate = [kw2] if rec else None
 
     thsad2 = thsad2 or thsad
     if radT >= 3:
         thsad2 = (thsad + thsad2) // 2
+
+    compensate_args = {}
+    if clip.format.sample_type == vs.FLOAT and is_limited_range(clip):
+        # limited range float luma has 255 levels where integer has 219, so the same picture has higher SADs
+        thsad, thsad2, thscd1 = (round(value * 255 / 219) for value in (thsad, thsad2, 400))
+        compensate_args['thscd1'] = thscd1
 
     S, A, R, C = MV.Super, MV.Analyse, MV.Recalculate, MV.Compensate
     fasthbd = fasthbd and clip.format.sample_type == vs.INTEGER and clip.format.bits_per_sample > 8
@@ -616,21 +642,12 @@ tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
         scenes = SCDetect(clip, threshold=scThresh, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools) if scThresh > 0 else clip
         first = radT if mStart else 0
         last = first + clip.num_frames - 1
-        if mStart:
-            scenes = core.std.Reverse(core.std.Trim(scenes, 1, radT)) + scenes
-        if mEnd:
-            scenes = scenes + core.std.Reverse(core.std.Trim(scenes, scenes.num_frames - radT, scenes.num_frames - 1))
-        dist = _scene_distances(scenes, radT, first, last)
+        dist = _scene_distances(_mirror_ends(scenes, radT, mStart, mEnd), radT, first, last)
 
     source = clip
-    if mStart or mEnd:
-        head = core.std.Reverse(core.std.Trim(clip, 1, radT)) if mStart else None
-        tail = core.std.Reverse(
-                   core.std.Trim(clip, clip.num_frames - radT,
-                                 clip.num_frames - 1)) if mEnd else None
-        if   head and tail: clip = head + clip + tail
-        elif head:          clip = head + clip
-        elif tail:          clip = clip + tail
+    clip = _mirror_ends(clip, radT, mStart, mEnd)
+    if ref is not None:
+        ref = _mirror_ends(ref, radT, mStart, mEnd)
 
     denoised = clip
     for _ in range(iterations):
@@ -640,11 +657,11 @@ tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
             supclip = core.resize.Point(supclip, format=supclip.format.replace(bits_per_sample=8).id)
 
         sup        = S(supclip, hpad=ablksize, vpad=ablksize,
-                     pel=pel, sharp=ssharp, rfilter=rfilter, blksize=ablksize, overlap=aoverlap)
+                     pel=pel, sharp=ssharp, rfilter=rfilter, blksize=ablksize, overlap=aoverlap, recalculate=recalculate)
 
         if blur or ref is not None or fasthbd:
             sup_render = S(denoised, hpad=ablksize, vpad=ablksize,
-                          pel=pel, sharp=ssharp, rfilter=rfilter, levels=1, blksize=ablksize, overlap=aoverlap)
+                          pel=pel, sharp=ssharp, rfilter=rfilter, levels=1, blksize=ablksize, overlap=aoverlap, recalculate=recalculate)
         else:
             sup_render = sup  # Safe: same source
 
@@ -660,9 +677,6 @@ tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
           fv.append(A(sup, isb=False, delta=d, **kw))
 
         if rec:
-          kw2 = dict(blksize=rblksize, overlap=roverlap,
-                     search=rsearch, truemotion=truemotion)
-
           bv = [R(sup, b, **kw2) for b in bv]
           fv = [R(sup, f, **kw2) for f in fv]
 
@@ -671,8 +685,8 @@ tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
 
         for d in range(radT):
           thresh = thsad if d == 0 else thsad2
-          bc.append(C(denoised, sup_render, bv[d], thsad=thresh))
-          fc.append(C(denoised, sup_render, fv[d], thsad=thresh))
+          bc.append(C(denoised, sup_render, bv[d], thsad=thresh, **compensate_args))
+          fc.append(C(denoised, sup_render, fv[d], thsad=thresh, **compensate_args))
 
         if dist is not None:
             # isb=True vectors compensate the following frames, isb=False the preceding ones
@@ -926,14 +940,19 @@ tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
     """
 
     source = clip
+    if source.format.sample_type == vs.FLOAT and not hasattr(core, 'spotless'):
+        raise vs.Error('SpotDelta: float input needs the spotless plugin')
 
     # ── S-Log: auto-level luma for mask generation only ──────────────────
-    if slog:
-        bits       = source.format.bits_per_sample
-        peak       = (1 << bits) - 1
+    if slog and source.format.sample_type == vs.FLOAT and is_limited_range(source):
+        source_lvl = source  # limited range float already has black at 0.0 and white at 1.0
+    elif slog:
+        isFLOAT    = source.format.sample_type == vs.FLOAT
+        peak       = 1.0 if isFLOAT else (1 << source.format.bits_per_sample) - 1
+        level      = float if isFLOAT else int
         source_lvl = core.std.Levels(source,
-                                     min_in  = int(peak * 0.063),
-                                     max_in  = int(peak * 0.922),
+                                     min_in  = level(peak * 0.063),
+                                     max_in  = level(peak * 0.922),
                                      min_out = 0,
                                      max_out = peak,
                                      planes  = [0])

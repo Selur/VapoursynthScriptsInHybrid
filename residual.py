@@ -49,7 +49,7 @@ def Vinverse(clp: vs.VideoNode, sstr: float = 2.7, amnt: int = 255, chroma: bool
     vlimD = EXPR([vshrpD, vblurD], expr=[expr])
     last = core.std.MergeDiff(vblur, vlimD)
     if amnt <= 0:
-        return clp
+        return clp if clp_orig is None else clp_orig
     elif amnt < 255:
         last = EXPR([clp, last], expr=['x {AMN} + y < x {AMN} + x {AMN} - y > x {AMN} - y ? ?'.format(AMN=scale(amnt, peak))])
 
@@ -61,12 +61,13 @@ def Vinverse(clp: vs.VideoNode, sstr: float = 2.7, amnt: int = 255, chroma: bool
 def Vinverse2(clp: vs.VideoNode, sstr: float = 2.7, amnt: int = 255, chroma: bool = True, scl: float = 0.25, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
     if not isinstance(clp, vs.VideoNode):
         raise vs.Error('Vinverse2: this is not a clip')
-        
-    if pick_tool(tools, 'vinverse', ('vinverse', 'std')) == 'vinverse':
+
+    # vinverse.vinverse2 passes chroma through whatever uv says, so chroma needs the std path
+    chroma = chroma and clp.format.num_planes > 1
+    if pick_tool(tools, 'vinverse', ('vinverse', 'std')) == 'vinverse' and not chroma:
         if amnt <= 0:
             return clp
-        uv= 3 if chroma else 2
-        return core.vinverse.vinverse2(clip=clp, sstr=sstr, amnt=_plugin_amnt(clp, amnt), scl=scl, uv=uv)
+        return core.vinverse.vinverse2(clip=clp, sstr=sstr, amnt=_plugin_amnt(clp, amnt), scl=scl, uv=2)
         
     if clp.format.sample_type == vs.INTEGER:
         neutral = 1 << (clp.format.bits_per_sample - 1)
@@ -90,7 +91,7 @@ def Vinverse2(clp: vs.VideoNode, sstr: float = 2.7, amnt: int = 255, chroma: boo
     vlimD = EXPR([vshrpD, vblurD], expr=[expr])
     last = core.std.MergeDiff(vblur, vlimD)
     if amnt <= 0:
-        return clp
+        return clp if clp_orig is None else clp_orig
     elif amnt < 255:
         last = EXPR([clp, last], expr=['x {AMN} + y < x {AMN} + x {AMN} - y > x {AMN} - y ? ?'.format(AMN=scale(amnt, peak))])
 

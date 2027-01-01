@@ -37,7 +37,7 @@ from nnedi3_resample import nnedi3_resample
 ################################################################################################
 
 
-def SMDegrain(input: vs.VideoNode, tr: int = 2, thSAD: int = 300, thSADC: Optional[int] = None, RefineMotion: bool = False, contrasharp: Optional[Union[bool, float]] = None, CClip: Optional[vs.VideoNode] = None, interlaced: bool = False, tff: Optional[bool] = None, plane: int = 4, Globals: int = 0, pel: Optional[int] = None, subpixel: int = 2, prefilter: Union[int, vs.VideoNode] = -1, mfilter: Optional[vs.VideoNode] = None,
+def SMDegrain(input: vs.VideoNode, tr: int = 2, thSAD: int = 300, thSADC: Optional[int] = None, RefineMotion: bool = False, contrasharp: Optional[Union[bool, int]] = None, CClip: Optional[vs.VideoNode] = None, interlaced: bool = False, tff: Optional[bool] = None, plane: int = 4, Globals: int = 0, pel: Optional[int] = None, subpixel: int = 2, prefilter: Union[int, vs.VideoNode] = -1, mfilter: Optional[vs.VideoNode] = None,
               blksize: Optional[int] = None, overlap: Optional[int] = None, search: int = 4, truemotion: Optional[bool] = None, MVglobal: Optional[bool] = None, dct: int = 0, limit: int = 255, limitc: Optional[int] = None, thSCD1: Optional[int] = None, thSCD2: int = 130, chroma: bool = True, hpad: Optional[int] = None, vpad: Optional[int] = None, Str: float = 1.0, Amp: float = 0.0625, opencl: bool = False, device: Optional[int] = None,
               tv_range: Optional[bool] = None, v4formulas: bool = False, LFR: bool = False, DCTFlicker: bool = False, bm3d_backend: Optional[str] = None, scd_thscd1: float = 400.0, scd_thscd2: float = 130.0,
               tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
@@ -245,9 +245,11 @@ def SMDegrain(input: vs.VideoNode, tr: int = 2, thSAD: int = 300, thSADC: Option
     if pelclip:
       nnediMode = 'nnedi3cl' if opencl else 'znedi3'
       cshift = 0.25 if pel == 2 else 0.375
-      pclip = nnedi3_resample(pref, w * pel, h * pel, src_left=cshift, src_top=cshift, nns=4, mode=nnediMode, device=device, tools=tools)
+      # nnedi3 and resize follow _Field and _FieldBased, the pelclip has to match the clip as it is
+      untag = lambda clip: clip.std.RemoveFrameProps(['_Field', '_FieldBased'])
+      pclip = nnedi3_resample(untag(pref), w * pel, h * pel, src_left=cshift, src_top=cshift, nns=4, mode=nnediMode, device=device, tools=tools)
       if not GlobalR:
-         pclip2 = nnedi3_resample(inputP, w * pel, h * pel, src_left=cshift, src_top=cshift, nns=4, mode=nnediMode, device=device, tools=tools)
+         pclip2 = nnedi3_resample(untag(inputP), w * pel, h * pel, src_left=cshift, src_top=cshift, nns=4, mode=nnediMode, device=device, tools=tools)
       super_search = MV.Super(pref, chroma=chroma, rfilter=4, pelclip=pclip, **super_args)
     else:
       super_search = MV.Super(pref, chroma=chroma, sharp=subpixel, rfilter=4, **super_args)
