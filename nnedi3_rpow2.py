@@ -1,8 +1,9 @@
 from __future__ import annotations
-from typing import Any, Dict, Mapping, Optional
+from typing import Mapping, Optional
 import vapoursynth as vs
 
 from helpers import NNEDI3
+from edi_rpow2 import edi_rpow2
 
 
 def nnedi3_rpow2(clip: vs.VideoNode, rfactor: int = 2, width: Optional[int] = None, height: Optional[int] = None, correct_shift: bool = True,
@@ -25,72 +26,30 @@ def nnedi3_rpow2(clip: vs.VideoNode, rfactor: int = 2, width: Optional[int] = No
             spline36 is the default one.
         nnedi3_args (mixed): For help with nnedi3 args
             refert to nnedi3 documentation.
+        tools (mapping): tools['nnedi3'] picks the nnedi3 implementation.
     """
     core = vs.core
 
-    # Setting up variables
-
-    plugins = core.get_plugins()
-
-    if width is None:
-        width = clip.width*rfactor
-    if height is None:
-        height = clip.height*rfactor
-    hshift = 0.0
-    vshift = -0.5
-    pkdnnedi: Dict[str, Any] = dict(dh=True, nsize=nsize, nns=nns, qual=qual, etype=etype,
-                    pscrn=pscrn, opt=opt, int16_prescreener=int16_prescreener,
-                    int16_predictor=int16_predictor, exp=exp, tools=tools)
-    pkdchroma = dict(kernel=kernel, sy=-0.5, planes=[2, 3, 3])
-
-    tmp = 1
-    times = 0
-    while tmp < rfactor:
-        tmp *= 2
-        times += 1
-
-    # Checks
-
     if rfactor < 2 or rfactor > 1024:
         raise ValueError("nnedi3_rpow2: rfactor must be between 2 and 1024")
-
-    if tmp != rfactor:
+    if rfactor & (rfactor - 1):
         raise ValueError("nnedi3_rpow2: rfactor must be a power of 2")
+    if correct_shift and not hasattr(core, 'fmtc'):
+        raise RuntimeError("nnedi3_rpow2: fmtconv plugin is required")
 
-    if 'com.deinterlace.nnedi3' not in plugins:
-        raise RuntimeError("nnedi3_rpow2: nnedi3 plugin is required")
-    if correct_shift or clip.format.subsampling_h:
-        if 'fmtconv' not in plugins:
-            raise RuntimeError("nnedi3_rpow2: fmtconv plugin is required")
+    def edi(c: vs.VideoNode, field: int, dh: bool) -> vs.VideoNode:
+        return NNEDI3(c, field=field, dh=dh, nsize=nsize, nns=nns, qual=qual, etype=etype,
+                      pscrn=pscrn, opt=opt, int16_prescreener=int16_prescreener,
+                      int16_predictor=int16_predictor, exp=exp, tools=tools)
 
-    # Processing
+    last = edi_rpow2(clip, rfactor, None, edi)
 
-    last = clip
-
-    for i in range(times):
-        field = 1 if i == 0 else 0
-        last = NNEDI3(last, field=field, **pkdnnedi)
-        last = core.std.Transpose(last)
-        if last.format.subsampling_w:
-            # Apparently always using field=1 for the horizontal pass somehow
-            # keeps luma/chroma alignment.
-            field = 1
-            hshift = hshift*2 - 0.5
-        else:
-            hshift = -0.5
-        last = NNEDI3(last, field=field, **pkdnnedi)
-        last = core.std.Transpose(last)
-
-    # Correct vertical shift of the chroma.
-
-    if clip.format.subsampling_h:
-        last = core.fmtc.resample(last, w=last.width, h=last.height, **pkdchroma)
-
-    if correct_shift is True:
-        last = core.fmtc.resample(last, w=width, h=height, kernel=kernel,
-                                  sx=hshift, sy=vshift)
-
-    if last.format.id != clip.format.id:
-        last = core.fmtc.bitdepth(last, csp=clip.format.id)
+    if correct_shift:
+        # Same shifts as edi_rpow2.correct_edi_shift, with the target size and kernel in one pass.
+        shift = -(rfactor - 1) / 2
+        vshift = [shift, shift * 2, shift * 2] if last.format.subsampling_h else shift
+        last = core.fmtc.resample(last, w=width or last.width, h=height or last.height, kernel=kernel, sx=shift, sy=vshift)
+        if last.format.id != clip.format.id:
+            last = core.fmtc.bitdepth(last, bits=clip.format.bits_per_sample)
 
     return last

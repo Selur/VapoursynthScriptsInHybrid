@@ -44,18 +44,16 @@ def correct_edi_shift(clip: vs.VideoNode, rfactor: int, plugin: str) -> vs.Video
     """
     Corrects subpixel shift introduced by NNEDI upscaling, depending on plugin.
     """
-    if clip.format.subsampling_w == 1:
-        hshift = -rfactor / 2 + 0.5
-    else:
-        hshift = -0.5
+    # Every doubling keeps the source lines on top, so the image moves by (rfactor - 1) / 2 pixels per direction.
+    shift = -(rfactor - 1) / 2
 
     if plugin == "fmtconv":
         bits = clip.format.bits_per_sample
         if clip.format.subsampling_h == 0:
-            clip = core.fmtc.resample(clip=clip, sx=hshift, sy=-0.5)
+            clip = core.fmtc.resample(clip=clip, sx=shift, sy=shift)
         else:
-            clip = core.fmtc.resample(clip=clip, sx=hshift, sy=-0.5, planes=[3, 2, 2])
-            clip = core.fmtc.resample(clip=clip, sx=hshift, sy=-1, planes=[2, 3, 3])
+            clip = core.fmtc.resample(clip=clip, sx=shift, sy=shift, planes=[3, 2, 2])
+            clip = core.fmtc.resample(clip=clip, sx=shift, sy=shift * 2, planes=[2, 3, 3])
         if bits != 16:
             clip = core.fmtc.bitdepth(clip=clip, bits=bits)
 
@@ -66,17 +64,17 @@ def correct_edi_shift(clip: vs.VideoNode, rfactor: int, plugin: str) -> vs.Video
                 resample_filter="spline36",
                 width=clip.width,
                 height=clip.height,
-                shift_w=hshift,
-                shift_h=-0.5
+                shift_w=shift,
+                shift_h=shift
             )
         else:
             Y = core.std.ShufflePlanes(clips=clip, planes=0, colorfamily=vs.GRAY)
             U = core.std.ShufflePlanes(clips=clip, planes=1, colorfamily=vs.GRAY)
             V = core.std.ShufflePlanes(clips=clip, planes=2, colorfamily=vs.GRAY)
 
-            Y = core.z.Subresize(Y, "spline36", clip.width, clip.height, shift_w=hshift,     shift_h=-0.5)
-            U = core.z.Subresize(U, "spline36", clip.width, clip.height, shift_w=hshift / 2, shift_h=-0.5)
-            V = core.z.Subresize(V, "spline36", clip.width, clip.height, shift_w=hshift / 2, shift_h=-0.5)
+            Y = core.z.Subresize(Y, "spline36", clip.width, clip.height, shift_w=shift,     shift_h=shift)
+            U = core.z.Subresize(U, "spline36", clip.width, clip.height, shift_w=shift / 2, shift_h=shift)
+            V = core.z.Subresize(V, "spline36", clip.width, clip.height, shift_w=shift / 2, shift_h=shift)
 
             clip = core.std.ShufflePlanes([Y, U, V], planes=[0, 0, 0], colorfamily=vs.YUV)
 
