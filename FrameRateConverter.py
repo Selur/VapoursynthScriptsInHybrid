@@ -1,6 +1,6 @@
 from __future__ import annotations
 # Frame Rate Converter
-# Version: 2.0 (2021-09-18) beta 9
+# Version: 2.1 (2026-09-10)
 # By Etienne Charland
 # Based on Oleg Yushko's YFRC artifact masking,
 # johnmeyer's frame interpolation code, and
@@ -37,15 +37,13 @@ from __future__ import annotations
 ##
 ## @ blkSize     - The block size. Latest MvTools2.dll version from Pinterf supports 6, 8, 12, 16, 24, 32, 48 and 64.
 ##                 Defaults for 4/3 video of height:
-##                 0-359:  8
-##                 360-749: 12
-##                 750-1199: 16
-##                 1200-1699: 24
+##                 0-749:  8
+##                 750-1599: 16
 ##                 1600-2160: 32
 ## 
 ## @ blkSizeV    - The vertical block size. (default = blkSize)
 ## 
-## @ frameDouble - Whether to double the frame rate and preserve original frames (default = True)
+## @ frameDouble - Whether to double the frame rate and preserve original frames (default = True without newNum, else False)
 ##
 ## @ output      - output mode [auto|flow|over|none|raw|mask|skip|diff|stripe] (default = auto)
 ##                 auto=normal artifact masking; flow=interpolation only; over=mask as cyan overlay, stripes mask as yellow; none=ConvertFPS only; raw=raw mask; 
@@ -61,7 +59,7 @@ from __future__ import annotations
 ## @ maskOcc     - Occlusion mask threshold, between 0 and 255. 0 to disable occlusion masking. (Default = 125)
 ##
 ## @ skipThr     - The threshold where a block is counted for the skip mask, between 0 and 255. Smaller = stronger.
-##                 Must be smaller (stronger) than maskThr. (Default = 55)
+##                 Must be smaller (stronger) than maskThr. (Default = 45)
 ##
 ## @ blendOver   - Try fallback block size when artifacts cover more than specified threshold, or 0 to disable.
 ##                 If it fails again, it will revert to frame blending. (default = 70)
@@ -71,7 +69,7 @@ from __future__ import annotations
 ##                 
 ## @ stp         - Stripe detection threshold, or 0 to disable. Frame blending will be applied to detected stripes. (default=35)
 ##
-## @ dct         - Overrides DCT parameter for MAnalyse (default: Normal=0, Slow=4, Slowest=1)
+## @ dct         - Overrides DCT parameter for MAnalyse (default: Normal=1, Slow=4, Slowest=1)
 ##                 
 ## @ dctRe       - Overrides DCT parameter for MRecalculate (default: Fast=0, Normal=4, Slowest=1)
 ##
@@ -119,7 +117,7 @@ def FrameRateConverter(C: vs.VideoNode, newNum: Optional[int] = None, newDen: Op
     if (oput < 0):
         raise vs.Error("FrameRateConverter: 'output' not one of (auto|flow|none|mask|skip|raw|diff|over) {'" + output + "'}")
     
-    frameDouble = bool(frameDouble) or not bool(newNum)
+    frameDouble = bool(frameDouble) if frameDouble is not None else not bool(newNum)
     newNum      = C.fps_num * 2 if frameDouble else (newNum or 60)
     newDen      = C.fps_den if frameDouble else (newDen or 1)
     if newNum == C.fps_num * 2 and newDen == C.fps_den:
@@ -129,8 +127,8 @@ def FrameRateConverter(C: vs.VideoNode, newNum: Optional[int] = None, newDen: Op
     blkSizeV    = blkSizeV or blkSize
     maskThr     = maskThr if maskThr is not None else (80 if pset==P_RIFE or pset==P_RIFEANIME else 95)
     maskOcc     = (maskOcc if maskOcc is not None else 125) if maskThr > 0 else 0
-    blendOver   = blendOver if blendOver is not None else (40 if pset==P_ANIME else 70)
-    skipOver    = skipOver if skipOver is not None else (140 if pset==P_ANIME else 210)
+    blendOver   = blendOver if blendOver is not None else (40 if pset==P_ANIME or pset==P_RIFEANIME else 70)
+    skipOver    = skipOver if skipOver is not None else (140 if pset==P_ANIME or pset==P_RIFEANIME else 210)
     calcPrefilter = bool(prefilter)
     prefilter   = prefilter or C
     rife        = rife if rife is not None else (2 if pset==P_RIFE or pset==P_RIFEANIME else 0)
@@ -336,7 +334,8 @@ def FrameRateConverter(C: vs.VideoNode, newNum: Optional[int] = None, newDen: Op
     elif oput == O_FLOW:                            # flow: interpolation only
         R = Flow
     elif oput == O_OVER:                            # over: mask as cyan overlay
-        R = FlowOver
+        # back to the format of the source; the values were read as 709 above, the properties stay those of the source
+        R = FlowOver.resize.Bicubic(format=C.format, matrix_s="709").std.CopyFrameProps(Flow)
     elif oput == O_NONE:                            # none: ConvertFPS only
         R = B
     elif oput == O_RAW:                             # raw:  raw mask
@@ -351,6 +350,8 @@ def FrameRateConverter(C: vs.VideoNode, newNum: Optional[int] = None, newDen: Op
         R = EMstp
     else:
         raise vs.Error("FrameRateConverter: 'output' INTERNAL ERROR")
+    if outFps:
+        R = R.std.AssumeFPS(fpsnum=newNum, fpsden=newDen) # blended and repeated frames still carry the duration of the source
 
     def getLuma(f: vs.VideoFrame) -> float:
         return f.props["PlaneStatsAverage"] * 256
