@@ -6,27 +6,27 @@ def ChromaShift(clip: vs.VideoNode, shift_left: int = 0, shift_right: int = 0, s
   
   core = vs.core
   chroma_u = core.std.ShufflePlanes(clip, planes=[1], colorfamily=vs.GRAY)
-  ov = chroma_u;
+  # the vacated area is filled with neutral chroma
+  neutral = 0.0 if clip.format.sample_type == vs.FLOAT else 1 << (clip.format.bits_per_sample - 1)
   chroma_u = core.std.CropRel(chroma_u, left=shift_left)
-  chroma_u = core.std.AddBorders(chroma_u, right=shift_left)
+  chroma_u = core.std.AddBorders(chroma_u, right=shift_left, color=neutral)
   chroma_u = core.std.CropRel(chroma_u, right=shift_right)
-  chroma_u = core.std.AddBorders(chroma_u, left=shift_right)
+  chroma_u = core.std.AddBorders(chroma_u, left=shift_right, color=neutral)
   chroma_u = core.std.CropRel(chroma_u, top=shift_top)
-  chroma_u = core.std.AddBorders(chroma_u, bottom=shift_top)
+  chroma_u = core.std.AddBorders(chroma_u, bottom=shift_top, color=neutral)
   chroma_u = core.std.CropRel(chroma_u, bottom=shift_bottom)
-  chroma_u = core.std.AddBorders(chroma_u, top=shift_bottom)
+  chroma_u = core.std.AddBorders(chroma_u, top=shift_bottom, color=neutral)
   
 
   chroma_v = core.std.ShufflePlanes(clip, planes=[2], colorfamily=vs.GRAY)
-  ov = chroma_v;
   chroma_v = core.std.CropRel(chroma_v, left=shift_left)
-  chroma_v = core.std.AddBorders(chroma_v, right=shift_left)
+  chroma_v = core.std.AddBorders(chroma_v, right=shift_left, color=neutral)
   chroma_v = core.std.CropRel(chroma_v, right=shift_right)
-  chroma_v = core.std.AddBorders(chroma_v, left=shift_right)
+  chroma_v = core.std.AddBorders(chroma_v, left=shift_right, color=neutral)
   chroma_v = core.std.CropRel(chroma_v, top=shift_top)
-  chroma_v = core.std.AddBorders(chroma_v, bottom=shift_top)
+  chroma_v = core.std.AddBorders(chroma_v, bottom=shift_top, color=neutral)
   chroma_v = core.std.CropRel(chroma_v, bottom=shift_bottom)
-  chroma_v = core.std.AddBorders(chroma_v, top=shift_bottom)
+  chroma_v = core.std.AddBorders(chroma_v, top=shift_bottom, color=neutral)
   
   
   clip = core.std.ShufflePlanes(clips=[clip, chroma_u, chroma_v], planes=[0, 0, 0], colorfamily=vs.YUV)  
@@ -79,6 +79,8 @@ def ChromaShiftF(clip: vs.VideoNode, interlaced: int = 0, frame_shift: int = 0) 
 
     if not (-3 <= frame_shift <= 3):
         raise ValueError("frame_shift must be between -3 and 3.")
+    if clip.format.color_family != vs.YUV:
+        raise vs.Error('ChromaShiftF: YUV input required')
 
     # Interlaced clips are shifted by fields; vertically subsampled chroma needs a field height that keeps whole chroma rows
     by_fields = bool(interlaced) and clip.height % (2 << clip.format.subsampling_h) == 0
@@ -89,7 +91,11 @@ def ChromaShiftF(clip: vs.VideoNode, interlaced: int = 0, frame_shift: int = 0) 
     clip_y, clip_u, clip_v = clip.std.SplitPlanes()
 
     # Shift chroma frames forward or backward
-    if frame_shift > 0:
+    if abs(frame_shift) >= clip.num_frames:
+        # the shift reaches beyond the clip: every frame takes the chroma of the last or first one
+        edge = -1 if frame_shift > 0 else 0
+        clip_u_shifted, clip_v_shifted = clip_u[edge] * clip.num_frames, clip_v[edge] * clip.num_frames
+    elif frame_shift > 0:
         clip_u_shifted = clip_u.std.Trim(frame_shift, clip_u.num_frames - 1) + clip_u[-1] * frame_shift
         clip_v_shifted = clip_v.std.Trim(frame_shift, clip_v.num_frames - 1) + clip_v[-1] * frame_shift
     elif frame_shift < 0:

@@ -8,7 +8,7 @@ from functools import partial
 from typing import Optional, Union, Sequence, Dict, List, Mapping
 
 from misc import MinBlur, mt_clamp, AverageFrames
-from helpers import GetPlane, cround, scale, clamp, Padding, DFTTest, get_expr, get_rg, pick_tool, zsmooth_namespace, tool_function, tool_loaded, m4, relative_expr, expr_backend, shift_clip
+from helpers import CAS, GetPlane, cround, scale, clamp, Padding, DFTTest, get_expr, get_rg, pick_tool, zsmooth_namespace, tool_function, tool_loaded, m4, relative_expr, expr_backend, shift_clip
 from color import LimitFilter
 
 ################################################################################################
@@ -392,7 +392,7 @@ def LSFmod(input: vs.VideoNode, strength: Optional[float] = None, Smode: Optiona
         RemoveGrain = partial(RG, mode=[kernel])
 
     if soft == -1:
-        soft = math.sqrt(((ss_x + ss_y) / 2 - 1) * 100) * 10
+        soft = math.sqrt(max((ss_x + ss_y) / 2 - 1, 0) * 100) * 10
     elif soft <= -2:
         soft = int((1 + 2 / (ss_x + ss_y)) * math.sqrt(strength))
     soft = min(soft, 100)
@@ -444,10 +444,12 @@ def LSFmod(input: vs.VideoNode, strength: Optional[float] = None, Smode: Optiona
         else:
             tmpScaled = EXPR(tmp, expr=[f'x {1 / factor if isInteger else factor} *'], format=tmp.format.replace(sample_type=vs.FLOAT, bits_per_sample=32))
             methodScaled = EXPR(method, expr=[f'x {1 / factor if isInteger else factor} *'], format=method.format.replace(sample_type=vs.FLOAT, bits_per_sample=32))
-            expr = f'x y = x x x y - abs {Szrp} / {1 / Spwr} pow {Szrp} * {Str} * x y - dup abs / * x y - dup * {Szrp * Szrp} {SdmpLo} + * x y - dup * {SdmpLo} + {Szrp * Szrp} * / * 1 {SdmpHi} 0 = 0 {(Szrp / SdmpHi) ** 4} ? + 1 {SdmpHi} 0 = 0 x y - abs {SdmpHi} / 4 pow ? + / * + ? {factor if isInteger else 1 / factor} *'
+            # SdmpHi 0 disables the damping of big changes
+            damp_high = f'1 {(Szrp / SdmpHi) ** 4} + 1 x y - abs {SdmpHi} / 4 pow + / *' if SdmpHi != 0 else ''
+            expr = f'x y = x x x y - abs {Szrp} / {1 / Spwr} pow {Szrp} * {Str} * x y - dup abs / * x y - dup * {Szrp * Szrp} {SdmpLo} + * x y - dup * {SdmpLo} + {Szrp * Szrp} * / * {damp_high} + ? {factor if isInteger else 1 / factor} *'
             normsharp = EXPR([tmpScaled, methodScaled], expr=[expr], format=tmp.format)
     else:
-        normsharp = pre.cas.CAS(sharpness=min(Str, 1))
+        normsharp = CAS(pre, sharpness=min(Str, 1))
 
         if secure:
             normsharp = EXPR([normsharp, pre], expr=['x y < x {i} + x y > x {i} - x ? ?'.format(i=scale(1, peak))])
@@ -580,7 +582,7 @@ def FineSharp(clip: vs.VideoNode, mode: int = 1, sstr: float = 2.5, cstr: Option
         raise TypeError("FineSharp: This is not a clip!")
 
     if cstr is None:
-        cstr = spline(sstr, {0: 0, 0.5: 0.1, 1: 0.6, 2: 0.9, 2.5: 1, 3: 1.1, 3.5: 1.15, 4: 1.2, 8: 1.25, 255: 1.5})
+        cstr = spline(min(max(sstr, 0), 255), {0: 0, 0.5: 0.1, 1: 0.6, 2: 0.9, 2.5: 1, 3: 1.1, 3.5: 1.15, 4: 1.2, 8: 1.25, 255: 1.5})
         if mode <= 0:
             cstr **= 0.8
 
@@ -706,7 +708,8 @@ def psharpen(clip: vs.VideoNode, strength: int = 25, threshold: int = 75, ss_x: 
 
     resz = clip
 
-    if src.format.num_planes != 1:
+    # YUV: luma only, RGB: all planes
+    if src.format.color_family == vs.YUV:
         clip = core.std.ShufflePlanes(clips=clip, planes=[0], colorfamily=vs.GRAY)
 
     max_ = core.std.Maximum(clip)
@@ -733,7 +736,7 @@ def psharpen(clip: vs.VideoNode, strength: int = 25, threshold: int = 75, ss_x: 
 
     clip = EXPR([nval, min_], ["x y +"])
 
-    if src.format.num_planes != 1:
+    if src.format.color_family == vs.YUV:
         clip = core.std.ShufflePlanes(
             clips=[clip, resz], planes=[0, 1, 2], colorfamily=src.format.color_family
         )
@@ -890,15 +893,18 @@ def UnsharpMask(clip: vs.VideoNode, strength: int = 64, radius: int = 3, thresho
     # Calculate maximum pixel value for the clip's bit depth (e.g., 255 for 8-bit, 1023 for 10-bit)
     maxvalue = (1 << clip.format.bits_per_sample) - 1
 
-    # Adjust threshold from 8-bit range to native bit depth
-    threshold = threshold * maxvalue // 255
+    # Adjust threshold from 8-bit range to native bit depth (0-1 for float)
+    threshold = threshold * maxvalue // 255 if clip.format.sample_type == vs.INTEGER else threshold / 255
+
+    # RGB has no luma plane: every plane is sharpened
+    num_sharpened = 3 if clip.format.color_family == vs.RGB else 1
 
     # Precompute strength factor for later use in the expression
     strength = strength / 128
 
     # Create a blurred version of the clip using a fast box blur
     
-    blurclip = tool_function(tools, 'boxblur', 'BoxBlur')(clip, hradius=radius, vradius=radius, planes=[0])
+    blurclip = tool_function(tools, 'boxblur', 'BoxBlur')(clip, hradius=radius, vradius=radius, planes=list(range(num_sharpened)))
 
     # Define the sharpening expression:
     # - If the absolute difference between original and blurred pixel exceeds threshold,
@@ -907,9 +913,9 @@ def UnsharpMask(clip: vs.VideoNode, strength: int = 64, radius: int = 3, thresho
     main_expr = f'x y - abs {threshold} > x y - {strength} * x + x ?'
     
     # Prepare expressions for each plane:
-    # - Apply sharpening only on luma (Y plane)
+    # - Apply sharpening only on luma (Y plane), or on all planes of RGB
     # - Pass chroma (Cb and Cr) planes through unchanged
-    expressions = [main_expr] + [""] * (clip.format.num_planes - 1)
+    expressions = [main_expr] * num_sharpened + [""] * (clip.format.num_planes - num_sharpened)
     
     # Apply the sharpening expression using the selected Expr function
     return expr_func(clips=[clip, blurclip], expr=expressions)
@@ -1101,15 +1107,22 @@ def AWarpSharp2(
     if not tool_loaded('warp', 'awarp'):
         raise ValueError("AWarpSharp2: none of the awarpsharpmt (aWarpSharpMT), warp (vapoursynth-awarpsharp2) and awarp (vapoursynth-awarp) plugins is loaded")
 
+    if clip.format.sample_type == vs.FLOAT:
+        # awarp gives NaN pixels on float clips, so they run at 16 bit
+        work = core.resize.Point(clip, format=clip.format.replace(sample_type=vs.INTEGER, bits_per_sample=16))
+        work = AWarpSharp2(work, thresh, blur, type, depth, chroma, planes, tools)
+        return core.std.CopyFrameProps(core.resize.Point(work, format=clip.format), clip)
+
     is_gray = clip.format.color_family == vs.GRAY
     if planes is None:
         planes = [0] if is_gray else [0, 1, 2]
 
-    if isinstance(depth, int):
-        depth = [depth, depth // 2, depth // 2]
-    depth = list(depth)
-    while len(depth) < 3:
-        depth.append(depth[-1])
+    # a missing chroma depth is the luma depth / 2, rounded towards 0, like in the warp plugin
+    depth = [depth] if isinstance(depth, int) else list(depth)
+    if len(depth) < 2:
+        depth.append(int(depth[0] / 2))
+    if len(depth) < 3:
+        depth.append(depth[1])
     # awarp.AWarp takes the depth on the same scale as warp.AWarpSharp2 (measured)
     depth = [max(-128, min(127, d)) for d in depth]
 

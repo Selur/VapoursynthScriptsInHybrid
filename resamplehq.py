@@ -37,6 +37,8 @@ def resample_hq(clip: vs.VideoNode, width: Optional[int] = None, height: Optiona
         descale (bool): Activates the kernel inversion mode, allowing to “undo” a previous upsizing
             by compensating the loss in high frequencies, giving a sharper and more accurate output
             than classic kernels, closer to the original. Default is False.
+            src_left, src_top, src_width and src_height then describe the window of the upsizing
+            to undo, in pixels of the target size (default: the whole target).
         filter_param_a (float): For the bicubic filter, filter_param_a represent the “b” parameter ,
             for the lanczos filter, it represents the number of taps.
         filter_param_b (float): For the bicubic filter, it represent the “c” parameter.
@@ -103,8 +105,14 @@ def resample_hq(clip: vs.VideoNode, width: Optional[int] = None, height: Optiona
 
     scaler_opts: Dict[str, Any] = dict(width=width, height=height)
 
+    # A negative width or height is an offset from the right or bottom; the window of descale counts in target pixels.
+    if src_width is not None and src_width < 0:
+        src_width += (width if descale else clip.width) - (src_left or 0)
+    if src_height is not None and src_height < 0:
+        src_height += (height if descale else clip.height) - (src_top or 0)
+
     if descale is True:
-        scaler_opts.update(src_top=src_top, src_left=src_left)
+        scaler_opts.update(src_left=src_left, src_top=src_top, src_width=src_width, src_height=src_height)
         if kernel == 'cubic' or kernel == 'bicubic':
             scaler_opts.update(b=filter_param_a, c=filter_param_b)
         elif kernel == 'lanczos':

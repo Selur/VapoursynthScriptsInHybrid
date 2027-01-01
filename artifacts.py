@@ -68,8 +68,9 @@ def RemoveSpots(clip: vs.VideoNode, grey: bool = False, limit: int = 16, tools: 
           using the original clip as a neighbour reference and repair-filtered
           versions as alternatives.
     """
+    grey = grey or clip.format.color_family == vs.GRAY
     planes = [0] if grey else [0, 1, 2]
-    
+
     # Temporal median of 3 frames: reduces spots that appear on single frames
     clensed = tool_function(tools, 'rg', 'Clense')(clip, planes=planes)
 

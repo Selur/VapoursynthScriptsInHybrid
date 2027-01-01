@@ -158,7 +158,7 @@ def GradFun3(src: vs.VideoNode, thr: Optional[float] = None, radius: Optional[in
         r2 = max(radius * 2 / 3, 3.0)
         r1 = max(radius * 1 / 3, 2.0)
         last = src
-        if pick_tool(tools, 'bilateral', ('vszip', 'bilateral'), lambda name: name == 'bilateral' or hasattr(core, 'vszip')) == 'vszip':
+        if pick_tool(tools, 'bilateral', ('vszip', 'bilateral')) == 'vszip':
           last = core.vszip.BilateralRecursive(last, ref=ref, sigmaS=r4 / 2, sigmaR=thr_1 / 255, planes=planes, algorithm=0)
         else:
           last = core.bilateral.Bilateral(last, ref=ref, sigmaS=r4 / 2, sigmaR=thr_1 / 255, planes=planes, algorithm=0)
@@ -256,6 +256,8 @@ def GradFun3(src: vs.VideoNode, thr: Optional[float] = None, radius: Optional[in
     # Value checking
     if src.format.color_family not in [vs.YUV, vs.GRAY]:
         raise TypeError(funcname + ': "src" must be YUV or GRAY color family!')
+    if src.format.sample_type != vs.INTEGER or src.format.bits_per_sample > 16:
+        raise TypeError(funcname + ': "src" must be 8-16 bit integer!')
     if ref.format.color_family not in [vs.YUV, vs.GRAY]:
         raise TypeError(funcname + ': "ref" must be YUV or GRAY color family!')
     if thr < 0.1 or thr > 10.0:
@@ -296,6 +298,9 @@ def GradFun3(src: vs.VideoNode, thr: Optional[float] = None, radius: Optional[in
     ref_16 = core.fmtc.bitdepth(ref, bits=16) if ref.format.bits_per_sample < 16 else ref
 
     # Main debanding
+    if 0 not in planes:
+        # only chroma is processed, in a single pass with the chroma settings
+        thr, radius, elast = thrc, radiusc, elastc
     chroma_flag = (thrc != thr or radiusc != radius or
                    elastc != elast) and 0 in planes and (1 in planes or 2 in planes)
 
@@ -533,7 +538,7 @@ def _GF3_smoothgrad_multistage(src: vs.VideoNode, ref: vs.VideoNode, radius: int
 def _GF3_smoothgrad_multistage_3(src: vs.VideoNode, radius: int, thr: float,
                                  elast: float, planes: Optional[Union[int, Sequence[int]]],
                                  tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
-    ref = SmoothGrad(src, radius=radius // 3, thr=thr * 0.8, elast=elast, tools=tools)
+    ref = SmoothGrad(src, radius=max(radius // 3, 1), thr=thr * 0.8, elast=elast, tools=tools)
     last = BoxFilter(src, radius=radius, planes=planes, tools=tools)
     last = BoxFilter(last, radius=radius, planes=planes, tools=tools)
     last = LimitFilter(last, src, thr=thr * 0.6, elast=elast, ref=ref, planes=planes, tools=tools)

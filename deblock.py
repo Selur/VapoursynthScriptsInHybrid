@@ -201,6 +201,14 @@ def AutoDeblock(src: vs.VideoNode, edgevalue: int = 24, db1: int = 1, db2: int =
         planes = []
         if deblocky: planes.append(0)
         if deblockuv: planes.extend([1, 2])
+    if not planes:
+        return src
+
+    def selected(clip: vs.VideoNode) -> vs.VideoNode:
+        # RemoveGrain and Deblock_QED run on every plane; the ones not selected come from the input
+        if all(p in planes for p in range(3)):
+            return clip
+        return core.std.ShufflePlanes([clip if p in planes else src for p in range(3)], [0, 1, 2], vs.YUV)
 
     PREWITT = core.edgemasks.Prewitt if pick_tool(tools, 'edgemasks', ('edgemasks', 'std')) == 'edgemasks' else core.std.Prewitt
     orig = PREWITT(src)
@@ -218,13 +226,13 @@ def AutoDeblock(src: vs.VideoNode, edgevalue: int = 24, db1: int = 1, db2: int =
     unfiltered = src
     predeblock = Deblock_QED(src_d, tools=tools)
 
-    fast = DFTTest(predeblock, tbsize=1, tools=tools)
-    weakdeblock = DFTTest(predeblock, sigma=db1, tbsize=1, planes=planes, tools=tools)
-    mediumdeblock = DFTTest(predeblock, sigma=db2, tbsize=1, planes=planes, tools=tools)
-    strongdeblock = DFTTest(predeblock, sigma=db3, tbsize=1, planes=planes, tools=tools)
+    fast = selected(DFTTest(predeblock, tbsize=1, planes=planes, tools=tools))
+    weakdeblock = selected(DFTTest(predeblock, sigma=db1, tbsize=1, planes=planes, tools=tools))
+    mediumdeblock = selected(DFTTest(predeblock, sigma=db2, tbsize=1, planes=planes, tools=tools))
+    strongdeblock = selected(DFTTest(predeblock, sigma=db3, tbsize=1, planes=planes, tools=tools))
 
     difforig = core.std.PlaneStats(orig, orig_d, prop='Orig')
-    diffnext = core.std.PlaneStats(src, src.std.DeleteFrames([0]), prop='YNext')
+    diffnext = core.std.PlaneStats(src, src.std.DeleteFrames([0]) if src.num_frames > 1 else src, prop='YNext')
 
     autodeblock = core.std.FrameEval(
         unfiltered,

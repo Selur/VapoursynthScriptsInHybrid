@@ -116,7 +116,7 @@ def EdgeCleaner(c: vs.VideoNode, strength: int = 10, rep: bool = True, rmode: in
         raise vs.Error('EdgeCleaner: RGB format is not supported')
 
     bits = c.format.bits_per_sample
-    peak = (1 << bits) - 1
+    peak = (1 << bits) - 1 if c.format.sample_type == vs.INTEGER else 1.0
 
     if c.format.color_family != vs.GRAY:
         c_orig = c
@@ -152,6 +152,9 @@ def EdgeCleaner(c: vs.VideoNode, strength: int = 10, rep: bool = True, rmode: in
         RG = get_rg(tools=tools)
         clean = RG(c, mode=17)
         diff = core.std.MakeDiff(c, clean)
+        if c.format.sample_type == vs.FLOAT:
+            # the levels below count from the neutral value 128 of an integer difference, a float one is centred on 0
+            diff = EXPR(diff, expr=f'x {scale_value(128, 8, bits)} +')
         mask = EXPR(PREWITT(RG(diff.std.Levels(min_in=scale_value(40, 8, bits), max_in=scale_value(168, 8, bits), gamma=0.35), mode=7)),
             expr=f'x {scale_value(4, 8, bits)} < 0 x {scale_value(16, 8, bits)} > {peak} x ? ?'
         )
@@ -541,8 +544,10 @@ def SecondOrderDehalo(
         raise vs.Error(f'FineDehalo2: Unknown edgemask type "{edgemask}"')
 
     EXPR = get_expr(tools)
-    temp_h = EXPR([mask_h, mask_v], ['x 3 * y -'])
-    temp_v = EXPR([mask_v, mask_h], ['x 3 * y -'])
+    # integer output is limited by the format, float masks need it here
+    limit = ' 0 max 1 min' if src.format.sample_type == vs.FLOAT else ''
+    temp_h = EXPR([mask_h, mask_v], ['x 3 * y -' + limit])
+    temp_v = EXPR([mask_v, mask_h], ['x 3 * y -' + limit])
 
     # --- Mask grower ---
     def grow(mask: vs.VideoNode, kind: str, coordinates: list[int]) -> vs.VideoNode:
@@ -553,16 +558,16 @@ def SecondOrderDehalo(
 
         if kind == 'tight':
             conv = core.std.Convolution(diff, matrix=[1] * 9)
-            return EXPR([conv], ['x 1.2 *'])
+            return EXPR([conv], ['x 1.2 *' + limit])
         elif kind == 'fast':
             conv = core.std.Convolution(diff, matrix=[0, 1, 0, 1, 4, 1, 0, 1, 0])
-            return EXPR([conv], ['x 1.5 *'])
+            return EXPR([conv], ['x 1.5 *' + limit])
         elif kind == 'strong':
             conv = core.std.Convolution(diff, matrix=[1, 2, 1, 2, 4, 2, 1, 2, 1])
-            return EXPR([conv], ['x 2.0 *'])
+            return EXPR([conv], ['x 2.0 *' + limit])
         else:
             conv = core.std.Convolution(diff, matrix=[1, 2, 1, 2, 4, 2, 1, 2, 1])
-            return EXPR([conv], ['x 1.8 *'])
+            return EXPR([conv], ['x 1.8 *' + limit])
 
     mask_h = grow(temp_h, growmask, [0, 1, 0, 0, 0, 0, 1, 0])
     mask_v = grow(temp_v, growmask, [0, 0, 0, 1, 1, 0, 0, 0])
@@ -720,7 +725,8 @@ def BlindDeHalo3(clp: vs.VideoNode, rx: float = 3.0, ry: float = 3.0, strength: 
     else:
         postclean = clean
 
-    last = core.std.DoubleWeave(postclean, tff=tff)[::2] if interlaced else postclean
+    # DoubleWeave tags its output as interlaced, the frame props of the input stay valid
+    last = core.std.CopyFrameProps(core.std.DoubleWeave(postclean, tff=tff)[::2], clp) if interlaced else postclean
 
     if not isGray:
         last = core.std.ShufflePlanes([last, clp_src], list(range(clp_src.format.num_planes)), clp_src.format.color_family)

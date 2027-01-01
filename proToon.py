@@ -66,7 +66,7 @@ def Xsharpen(clip: vs.VideoNode, strength: int = 128, threshold: int = 8, tools:
     threshold = threshold * ((1 << bits) - 1) / 255
     expr = f"y x - x z - min {threshold} < x z - y x - < z y ? {strength / 256} * x {(256 - strength) / 256} * + x ?"
     EXPR = get_expr(tools)
-    return EXPR([clip, clip.std.Maximum(planes=0), clip.std.Minimum(planes=0)], [expr, ""])
+    return EXPR([clip, clip.std.Maximum(planes=0), clip.std.Minimum(planes=0)], [expr] + [""] * (clip.format.num_planes - 1))
 
 def merge_chroma(luma: vs.VideoNode, chroma: vs.VideoNode) -> vs.VideoNode:
     return core.std.ShufflePlanes([luma, chroma], planes=[0, 1, 2], colorfamily=vs.YUV)
@@ -77,6 +77,10 @@ def proToon(input: vs.VideoNode,
             ssw: int = 4, ssh: int = 4, 
             xstren: int = 255, xthresh: int = 255, pcScale: bool = False, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
 
+    if input.format.color_family not in (vs.YUV, vs.GRAY) or input.format.sample_type != vs.INTEGER:
+        raise vs.Error('proToon: YUV or GRAY integer input required')
+
+    num_planes = input.format.num_planes
     bits = input.format.bits_per_sample
     scale = (1 << bits) - 1
 
@@ -115,7 +119,11 @@ def proToon(input: vs.VideoNode,
         ).std.Convolution(matrix=[1, 1, 1, 1, 1, 1, 1, 1, 1])
     )
 
-    masked = mask and core.std.MaskedMerge(input, darkened, edgemask) or merge_chroma(darkened, input)
+    # the darkening applies to the luma only, the chroma comes from the input
+    if mask:
+        masked = core.std.MaskedMerge(input, darkened, edgemask, planes=[0])
+    else:
+        masked = darkened if num_planes == 1 else merge_chroma(darkened, input)
 
     if sharpen:
         upscaled = core.resize.Lanczos(masked, width=input.width * ssw, height=input.height * ssh)
@@ -132,9 +140,9 @@ def proToon(input: vs.VideoNode,
         maxY = 235 * scale // 255
         maxC = 240 * scale // 255
         if pick_tool(tools, 'limiter', ('vszip', 'std'), lambda name: name == 'std' or hasattr(core, 'vszip')) == 'vszip':
-          output = core.vszip.Limiter(output, min=[minV,minV,minV], max=[maxY,maxC,maxC])
+          output = core.vszip.Limiter(output, min=[minV,minV,minV][:num_planes], max=[maxY,maxC,maxC][:num_planes])
         else:
-          output = core.std.Limiter(output, min=[minV,minV,minV], max=[maxY,maxC,maxC])
+          output = core.std.Limiter(output, min=[minV,minV,minV][:num_planes], max=[maxY,maxC,maxC][:num_planes])
     return output
 
 

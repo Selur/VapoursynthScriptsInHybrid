@@ -99,8 +99,10 @@ def Toon(input: vs.VideoNode, str: float = 1.0, l_thr: int = 2, u_thr: int = 12,
     if input.format.color_family == vs.RGB:
         raise vs.Error('Toon: RGB format is not supported')
 
-    neutral = 1 << (input.format.bits_per_sample - 1)
-    peak = (1 << input.format.bits_per_sample) - 1
+    is_float = input.format.sample_type == vs.FLOAT
+    neutral = 0.0 if is_float else 1 << (input.format.bits_per_sample - 1)
+    neutral8 = 0 if is_float else 128
+    peak = 1.0 if is_float else (1 << input.format.bits_per_sample) - 1
     multiple = peak / 255
 
     if input.format.color_family != vs.GRAY:
@@ -128,7 +130,7 @@ def Toon(input: vs.VideoNode, str: float = 1.0, l_thr: int = 2, u_thr: int = 12,
     sharpened = core.std.Crop(sharpened, 6, 6, 6, 6)      
     
     last = EXPR([last, sharpened], expr=['x y min'])
-    expr = f'y {lthr} <= {neutral} y {uthr} >= x {uthr8} y {multiple} / - 128 * x {multiple} / y {multiple} / {lthr8} - * + {ludiff} / {multiple} * ? {neutral} - {str} * {neutral} + ?'
+    expr = f'y {lthr} <= {neutral} y {uthr} >= x {uthr8} y {multiple} / - {neutral8} * x {multiple} / y {multiple} / {lthr8} - * + {ludiff} / {multiple} * ? {neutral} - {str} * {neutral} + ?'
     last = core.std.MakeDiff(input, EXPR([last, last.std.Maximum()], expr=[expr]))
 
     if input_orig is not None:

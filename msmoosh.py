@@ -189,7 +189,7 @@ def _make_edge_mask(clip: vs.VideoNode,
         m0 = _plane_edge(0)
         m1 = _plane_edge(1)
         m2 = _plane_edge(2)
-        combined = EXPR([m0, m1, m2], "x y or z or")
+        combined = EXPR([m0, m1, m2], "x y max z max")
         return core.std.ShufflePlanes(
             [combined, combined, combined],
             planes=[0, 0, 0],

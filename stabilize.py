@@ -115,8 +115,9 @@ def Stab(clp: vs.VideoNode, dxmax: int = 8, dymax: int = 8, mirror: int = 5, scd
         temp = getattr(core, soften).TemporalSoften(pref, radius=ts, threshold=[255], scenechange=-1, scalep=True)
         temp2 = getattr(core, soften).TemporalSoften(pref, radius=1, threshold=[255], scenechange=-1, scalep=True)
     else:
-        temp = misc.AverageFrames(pref, weights=[1] * (2 * ts + 1), scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools)
-        temp2 = misc.AverageFrames(pref, weights=[1] * 3, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools)
+        # scenechange=True reads the _SceneChangePrev/Next of SCDetect above
+        temp = core.std.AverageFrames(pref, weights=[1] * (2 * ts + 1), scenechange=True)
+        temp2 = core.std.AverageFrames(pref, weights=[1] * 3, scenechange=True)
     rep = tool_function(tools, 'rg', 'Repair')(temp, temp2, 1)
     inter = core.std.Interleave([rep, pref])
     estimate_input = _stab_expand_luma(inter, luma_exp)
@@ -231,7 +232,11 @@ def _vbd_analyse(clip: vs.VideoNode, radius: int, width: int, motion: float, smo
     expr = get_expr(tools)
     height = max(16, round(clip.height * width / clip.width / 2) * 2)
     luma = core.std.ShufflePlanes(clip, 0, vs.GRAY) if fmt.color_family == vs.YUV else clip
-    small = core.resize.Bilinear(luma, width, height, format=vs.GRAYS)
+    if fmt.sample_type == vs.INTEGER:
+        # integer samples are read as full range, so 1/255 in float is one 8-bit level whatever the range of the clip (the range property would override range_in)
+        small = core.resize.Bilinear(core.std.RemoveFrameProps(luma, props=['_Range', '_ColorRange']), width, height, format=vs.GRAYS, range_in_s='full', range_s='full')
+    else:
+        small = core.resize.Bilinear(luma, width, height, format=vs.GRAYS)
     # scene detection on an 8-bit copy: scd.Detect takes integer clips only
     scenes = misc.SCDetect(core.resize.Point(small, format=vs.GRAY8), threshold=scthresh, tools=tools)
     small = core.std.CopyFrameProps(small, scenes, props=['_SceneChangePrev', '_SceneChangeNext'])

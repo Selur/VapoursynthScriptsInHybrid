@@ -24,16 +24,12 @@ from __future__ import annotations
 
 from typing import Sequence, Union
 import vapoursynth as vs
+from helpers import get_expr
 
 core = vs.core
 
 def _Expr(clips: Union[vs.VideoNode, Sequence[vs.VideoNode]], expr: Union[str, Sequence[str]]) -> vs.VideoNode:
-    if hasattr(core, 'akarin'):
-        return core.akarin.Expr(clips, expr)
-    elif hasattr(core, 'cranexpr'):
-        return core.cranexpr.Expr(clips, expr)
-    else:
-        return core.std.Expr(clips, expr)
+    return get_expr()(clips, expr)
 
 def _RemoveGrain(clip: "vs.VideoNode", mode: int) -> "vs.VideoNode":
     if hasattr(core, "zsmooth"):
@@ -50,10 +46,10 @@ def _Repair(clip: "vs.VideoNode", reference: "vs.VideoNode", mode: int) -> "vs.V
     return core.rgvs.Repair(clip, reference, mode)
 
 def _TemporalSoften(clip: "vs.VideoNode", radius: int, threshold: int) -> "vs.VideoNode":
-    """Temporal soften with scene-change awareness.
+    """Temporal soften that honours the _SceneChangePrev/_SceneChangeNext
+    properties of the clip (set by the caller).
 
-    zsmooth.TemporalSoften uses a flat threshold array and scenechange=-1 to
-    honour existing _SceneChangePrev/_SceneChangeNext properties set upstream.
+    zsmooth.TemporalSoften uses a flat threshold array and scenechange=-1.
     focus2.TemporalSoften2 (the legacy fallback) uses separate luma/chroma
     threshold arguments and its own scenechange parameter.
     """
@@ -62,11 +58,10 @@ def _TemporalSoften(clip: "vs.VideoNode", radius: int, threshold: int) -> "vs.Vi
         # bit-depth scale, so pass scalep=True for automatic conversion.
         # scenechange=-1 reuses any _SceneChangePrev/Next props already on the clip.
         return core.zsmooth.TemporalSoften(clip, radius=radius, threshold=[threshold], scenechange=-1, scalep=True)
-    # Legacy fallback: luma_threshold=threshold, chroma disabled (0); focus2 reads the scene change props of SCDetect whenever scenechange > 0.
+    # Legacy fallback: luma_threshold=threshold, chroma disabled (0); focus2 reads the scene change props whenever scenechange > 0.
     # focus2 compares its thresholds with raw samples, so the 8-bit threshold is scaled to the bit depth.
-    import misc
     scaled = threshold << (clip.format.bits_per_sample - 8)
-    return core.focus2.TemporalSoften2(misc.SCDetect(clip, threshold=0.1), radius, scaled, 0, 32, 2)
+    return core.focus2.TemporalSoften2(clip, radius, scaled, 0, 32, 2)
 
 
 # ---------------------------------------------------------------------------
@@ -131,12 +126,14 @@ def Sharpen2(
         power:     Exponent that controls the curve shape; higher = more
                    aggressive recovery of fine detail relative to coarse edges.
         zp:        Zero-point in sample units; the pivot of the power curve.
-        lodmp:     Low-end damping; softens the curve for differences smaller
-                   than this value to avoid noise amplification.
-        hidmp:     High-end damping; rolls off gain for large differences.
-                   Set to 0 to disable.
+        lodmp:     Low-end damping; softens the curve for small differences to
+                   avoid noise amplification. Added to the squared difference,
+                   so in squared sample units.
+        hidmp:     High-end damping in sample units; rolls off gain for large
+                   differences. Set to 0 to disable.
         rgmode:    RemoveGrain mode used to build the blurred reference.
-                   Negative values select a MinBlur radius instead.
+                   Negative values select a MinBlur radius instead, 0 does not
+                   sharpen.
         nsmode:    1 = original nonlinear sharpening (default).
                    0 = corrected variant.
         diff:      When True, return the sharpening difference clip rather
@@ -156,6 +153,9 @@ def Sharpen2(
 
     if rgmode > 0:
         blur = _RemoveGrain(clip, rgmode)
+    elif rgmode < 0:
+        import misc
+        blur = misc.MinBlur(clip, -rgmode)
     else:
         blur = clip
 
@@ -177,7 +177,7 @@ def Sharpen2(
     sharpened = core.std.Expr([clip, blur], [expr])
 
     if diff:
-        return core.std.MakeDiff(clip, sharpened)
+        return core.std.MakeDiff(sharpened, clip)
     return sharpened
 
 
@@ -230,6 +230,11 @@ def SootheSS(
     # Work in difference space: values above mid mean the sharpener lifted the
     # pixel; values below mid mean it pulled it down.
     diff = core.std.MakeDiff(orig, sharp)
+
+    if sootheT != 0 and orig.num_frames > 1:
+        # The temporal average stops at the scene changes of the picture, not of the difference.
+        import misc
+        diff = core.std.CopyFrameProps(diff, misc.SCDetect(orig), props=['_SceneChangePrev', '_SceneChangeNext'])
 
     if sootheS > 0:
         # Spatially blur the difference with a 3x3 average (RemoveGrain mode 20)
@@ -383,6 +388,7 @@ def SeeSaw(
     mid     = 0       if isFLOAT else 1 << (bd - 1)           # neutral difference value
     peak    = 1.0     if isFLOAT else float((1 << bd) - 1)    # maximum sample value
 
+    diff    = diff and Smode > 0                              # the difference path needs the 1:1 reference pass
     Spower  = max(int(Spower), 1)
     SdampHi = max(SdampHi, 0.0)
     ssx     = max(ssx, 1.0)
@@ -398,6 +404,11 @@ def SeeSaw(
     # power curve's shape stays perceptually consistent across settings.
     Szp     = Szp     / (sstr ** 0.25) / (((ssx + ssy) / 2.0) ** 0.5)
     SdampLo = max(SdampLo / (sstr ** 0.25) / (((ssx + ssy) / 2.0) ** 0.5), 0.0)
+
+    # 8-bit units to sample units; SdampLo is added to a squared difference.
+    Szp     *= i
+    SdampHi *= i
+    SdampLo *= i * i
 
     # --- Threshold constants (8-bit units scaled to working bit depth) ------
 
@@ -482,8 +493,10 @@ def SeeSaw(
         head = Sharpen2(tame, sstr, Spower, Szp, SdampLo, SdampHi, 4, NSmode, diff)
         # Mask strong edges so the sharpener does not overshoot them; the
         # Sobel+expand+blur mask covers the full edge neighbourhood.
+        # "Not sharpened" is tame itself, or the neutral value for a difference clip.
+        unsharpened = core.std.BlankClip(tame, color=[mid] * tame.format.num_planes, keep=True) if diff else tame
         head = core.std.MaskedMerge(
-            head, tame,
+            head, unsharpened,
             tame.std.Sobel().std.Maximum().std.Convolution(matrix=[1] * 9)
         )
 
