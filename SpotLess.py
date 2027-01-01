@@ -231,11 +231,11 @@ def _z_padding(clip: vs.VideoNode,
 # ---------------------------------------------------------------------------
 
 def _scharr(clip: vs.VideoNode, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
-    """Scharr edge magnitude – operates on luma, returns GRAY."""
+    """Scharr edge magnitude – operates on luma, returns GRAY. Scaled like mt_edge: absolute value / 16 (sum of the positive weights)."""
     g  = GetPlane(clip,0)
-    # Convolution for the horizontal and vertical passes
-    sx = core.std.Convolution(g, matrix=[3, 0, -3, 10, 0, -10, 3, 0, -3])
-    sy = core.std.Convolution(g, matrix=[3, 10, 3, 0, 0, 0, -3, -10, -3])
+    # saturate=False gives the absolute value, so edges of both directions count
+    sx = core.std.Convolution(g, matrix=[3, 0, -3, 10, 0, -10, 3, 0, -3], divisor=16, saturate=False)
+    sy = core.std.Convolution(g, matrix=[3, 10, 3, 0, 0, 0, -3, -10, -3], divisor=16, saturate=False)
     return _expr2(sx, sy, 'x x * y y * + sqrt', tools=tools)
 
 
