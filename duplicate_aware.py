@@ -1,38 +1,68 @@
 from __future__ import annotations
 import vapoursynth as vs
 from vapoursynth import core
-from typing import Callable
+from typing import Callable, Dict
+
+def with_difference(clip: vs.VideoNode) -> vs.VideoNode:
+    """
+    The clip with PlaneStatsDiff to the previous frame: of the first plane, for RGB the average over all three planes.
+    """
+    if clip.format.color_family != vs.RGB:
+        return core.std.PlaneStats(clip, clip[0] + clip)
+    # PlaneStats takes no half float
+    stats = core.resize.Bicubic(clip, format=vs.RGBS) if clip.format.id == vs.RGBH else clip
+    stats = core.std.StackVertical([core.std.ShufflePlanes(stats, p, vs.GRAY) for p in range(3)])
+    stats = core.std.PlaneStats(stats, stats[0] + stats)
+    return core.std.CopyFrameProps(clip, stats, props=['PlaneStatsDiff'])
+
+
+class DuplicateRuns:
+    """
+    First frame of the run of duplicates a frame belongs to, the same for every evaluation order.
+
+    `stats` carries PlaneStatsDiff to the previous frame; a frame is a duplicate when it is <= thresh.
+    """
+    def __init__(self, stats: vs.VideoNode, thresh: float) -> None:
+        self.stats = stats
+        self.thresh = thresh
+        self.starts: Dict[int, int] = {0: 0}
+
+    def start(self, n: int, f: vs.VideoFrame) -> int:
+        """Run start of frame n, `f` is frame n of `stats`."""
+        visited = []
+        k, diff = n, f.props['PlaneStatsDiff']
+        while True:
+            start = self.starts.get(k)
+            visited.append(k)
+            if start is None and diff > self.thresh:
+                start = k
+            if start is not None:
+                break
+            k -= 1
+            if k not in self.starts:
+                # the synchronous request gives the worker thread free, an asynchronous one would block with one thread
+                with self.stats.get_frame(k) as frame:
+                    diff = frame.props['PlaneStatsDiff']
+        # entries never change once set, so threads can share them without a lock
+        for k in visited:
+            self.starts[k] = start
+        return start
+
 
 class _DuplicateAwareProcessor:
     """
-    Internal helper class to manage the state for the duplicate-aware process.
-    An instance of this class is created by the main `duplicateAware` function.
-    It holds the state of the previously processed frame and applies the
-    user-defined filter function as needed.
+    Internal helper class for the duplicate-aware process, created by `duplicateAware`.
+    Every frame shows the processed first frame of its run of duplicates.
     """
-    def __init__(self, clip: vs.VideoNode, filter_func: Callable[[vs.VideoNode], vs.VideoNode], thresh: float, debug: bool) -> None:
-        self.clip = clip
-        self.filter_func = filter_func
+    def __init__(self, processed: vs.VideoNode, stats: vs.VideoNode, thresh: float, debug: bool) -> None:
+        self.processed = processed
+        self.runs = DuplicateRuns(stats, thresh)
         self.thresh = thresh
         self.debug = debug
-        self.previous_processed_frame: vs.VideoNode = None
 
     def process(self, n: int, f: vs.VideoFrame) -> vs.VideoNode:
-        """
-        This is the callback function invoked by FrameEval for each frame.
-
-        It checks if the current frame 'n' is a duplicate based on the PlaneStatsDiff
-        property from the frame 'f'. If it's not a duplicate, it processes the
-        frame from the original clip; otherwise, it returns the last processed frame.
-        """
-        # Frame 0 is always processed. For subsequent frames, check the difference threshold.
-        if n == 0 or f.props['PlaneStatsDiff'] > self.thresh:
-            # Not a duplicate: apply the user-provided filter to the current frame.
-            processed = self.filter_func(self.clip[n])
-            self.previous_processed_frame = processed
-        # If it is a duplicate, we do nothing and simply re-use self.previous_processed_frame.
-
-        out = self.previous_processed_frame
+        """This is the callback function invoked by FrameEval for each frame, `f` carries PlaneStatsDiff."""
+        out = self.processed[self.runs.start(n, f)]
 
         # If debugging is enabled, overlay the frame number and diff value.
         if self.debug:
@@ -44,6 +74,8 @@ class _DuplicateAwareProcessor:
             original_format = out.format
             original_cf = original_format.color_family
             matrix = f.props.get('_Matrix', 1) if original_cf == vs.YUV else None
+            # 2 = unspecified
+            matrix = 1 if matrix == 2 else matrix
             
             if original_cf == vs.RGB and original_format.bits_per_sample > 8:
                  debug_clip = core.resize.Bicubic(out, format=vs.RGBS, dither_type='error_diffusion')
@@ -68,28 +100,26 @@ def duplicateAware(
     Applies a VapourSynth filter function only to frames that are not duplicates
     of the preceding frame, significantly speeding up slow filters on content
     with repeated frames.
+
+    `func` is called once with the whole clip and has to return as many frames.
     """
     if not isinstance(clip, vs.VideoNode):
         raise TypeError("duplicateAware: 'clip' must be a VapourSynth VideoNode.")
     if not callable(func):
         raise TypeError("duplicateAware: 'func' must be a callable function.")
 
-    stats_clip = clip
-    if clip.format.id == vs.RGBH:
-        stats_clip = core.resize.Bicubic(clip, format=vs.RGBS)
+    prop_clip = with_difference(clip)
 
-    prop_clip = core.std.PlaneStats(stats_clip, stats_clip[0] + stats_clip)
-   
-    # 1. Process the first frame to discover the output properties (format, resolution, etc.)
-    processed_frame_zero = func(clip[0])
+    # 1. Build the filter once; only the requested frames are computed.
+    processed = func(clip)
+    if processed.num_frames != clip.num_frames:
+        raise vs.Error("duplicateAware: 'func' must not change the number of frames.")
+    # the cache has to be on: duplicates request the frame of their run start again
+    core.std.SetVideoCache(processed, mode=1)
 
-    # 2. Create a BlankClip that has the properties of the processed frame,
-    #    but crucially, the length of the original input clip. This is the template.
-    template_clip = core.std.BlankClip(
-        clip=processed_frame_zero,
-        length=clip.num_frames
-    )
+    # 2. A BlankClip with the output properties (format, resolution, etc.) is the template.
+    template_clip = core.std.BlankClip(clip=processed)
 
-    processor = _DuplicateAwareProcessor(clip, func, thresh, debug)
-    
+    processor = _DuplicateAwareProcessor(processed, prop_clip, thresh, debug)
+
     return core.std.FrameEval(template_clip, processor.process, prop_src=prop_clip)

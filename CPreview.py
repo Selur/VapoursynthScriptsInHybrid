@@ -161,7 +161,9 @@ def CPreview(Source: vs.VideoNode, CL: int, CR: int, CT: int, CB: int, Frame: bo
     CPreviewVideo = CPreviewVideo if not (Frame or Time) else \
       CP_Position(CPreviewVideo, Frame, Time, Type, PropSAR, SubText, tools=tools)
 
-    return (CPreviewVideo if not IsHalfFloat else core.resize.Bicubic(CPreviewVideo, format=vs.YUV444PH)) \
+    HalfFloatID = Source_ID if (IsRGBSource or IsGraySource) else vs.YUV444PH
+
+    return (CPreviewVideo if not IsHalfFloat else core.resize.Bicubic(CPreviewVideo, format=HalfFloatID)) \
       if (Type == 1) or (Type == 4) or not IsChromaSS else \
       core.resize.Bicubic(CPreviewVideo, format=Source_ID, chromaloc=PropChroma)
 
@@ -609,11 +611,11 @@ def CP_Pos(n: int, Source: vs.VideoNode, FRateNum: int, FRateDen: int, Frame: bo
 
     if Time:
 
-        F_Position = n * FRateDen / FRateNum
-        HH = m.floor(F_Position / 3600)
-        MM = m.floor(F_Position / 60) % 60
-        SS = m.floor(F_Position) % 60
-        MS = m.floor((F_Position - m.floor(F_Position)) * 1000)
+        # whole milliseconds in integer math, a float falls below the exact value
+        Seconds, MS = divmod(n * FRateDen * 1000 // FRateNum, 1000)
+        HH = Seconds // 3600
+        MM = Seconds // 60 % 60
+        SS = Seconds % 60
         Pos = '{:02.0f}:{:02.0f}:{:02.0f}.{:03.0f}'.format(HH, MM, SS, MS)
 
     else: Pos = ''

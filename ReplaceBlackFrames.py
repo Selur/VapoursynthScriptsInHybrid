@@ -11,7 +11,8 @@ from ReplaceBlackFrames import ReplaceBlackFrames
 rbf = ReplaceBlackFrames(clip, debug=True, thresh=0.1, method='previous')
 clip = rbf.out
 
-debug: whether to display the average luma
+thresh: a frame is black when its average luma (RGB: the average of every plane) is not above it
+debug: whether to display the average luma (RGB: the highest plane average)
 method: 
  'previous': replace black frames with the last non-black frame
  'interpolateSVP': replace black frames whit interpolatied frames using SVP (GPU)
@@ -33,6 +34,9 @@ class ReplaceBlackFrames:
   def __init__(self, clip: vs.VideoNode, thresh: float=0.1, debug: bool=False, method: str='previous', rifeSC: float=0.15, scd_thscd1: float=400.0, scd_thscd2: float=130.0, tools: Optional[Mapping[str, str]] = None) -> None:
       self.thresh = thresh
       self.debug = debug
+      # both names mean SVP on the CPU
+      if method == 'interpolateSVPCPU':
+        method = 'interpolateCPU'
       self.method = method
       # (interpolated clip, start, end) of the last interpolation, replaced as a whole so FrameEval threads never see a mixed state
       self.cache = None
@@ -49,17 +53,27 @@ class ReplaceBlackFrames:
       if (method == 'interpolateRIFE') and clip.format.id not in (vs.RGBS, vs.RGBH):
         raise ValueError(f'ReplaceBlackFrames: "clip" color format need to be RGBS or RGBH when RIFE is used!\n{clip.format}')
       self.clip = core.std.PlaneStats(clip)
+      # RGB is black only when all three planes are
+      self.stats = self.clip
+      self.averages = ['PlaneStatsAverage']
+      if clip.format.color_family == vs.RGB:
+        self.stats = self.clip.std.PlaneStats(plane=1, prop='Green').std.PlaneStats(plane=2, prop='Blue')
+        self.averages += ['GreenAverage', 'BlueAverage']
+
+  # average luma, the highest plane average for RGB
+  def average(self, f: vs.VideoFrame) -> float:
+    return max(f.props[name] for name in self.averages)
 
   def previous(self, n: int, f: vs.VideoFrame) -> vs.VideoNode:
     out = self.get_current_or_previous(n)
     if self.debug:
-      return out.text.Text(text="Org, avg: "+str(f.props['PlaneStatsAverage']),alignment=8)            
+      return out.text.Text(text="Org, avg: "+str(self.average(f)),alignment=8)
     return out
   
   def interpolate(self, n: int, f: vs.VideoFrame) -> vs.VideoNode:
     out = self.get_current_or_interpolate(n)
     if self.debug:
-      return out.text.Text(text="avg: "+str(f.props['PlaneStatsAverage']),alignment=8)            
+      return out.text.Text(text="avg: "+str(self.average(f)),alignment=8)
     return out
 
   def get_current_or_previous(self, n: int) -> vs.VideoNode:
@@ -88,7 +102,7 @@ class ReplaceBlackFrames:
   def interpolateWithSVP(self, clip: vs.VideoNode, n: int, start: int, end: int) -> vs.VideoNode:   
       if self.method == 'interpolateSVP':
         super = core.svp1.Super(clip,"{gpu:1}")
-      else: # self.method == 'interpolateSVPCPU':
+      else: # self.method == 'interpolateCPU':
         super = core.svp1.Super(clip,"{gpu:0}")
       vectors = core.svp1.Analyse(super["clip"],super["data"],clip,"{}")
       num = end - start
@@ -134,10 +148,10 @@ class ReplaceBlackFrames:
 
 
   def is_not_black(self, n: int) -> bool:
-    return self.clip.get_frame(n).props['PlaneStatsAverage'] > self.thresh
+    return self.average(self.stats.get_frame(n)) > self.thresh
   
   @property
   def out(self) -> vs.VideoNode:
     if self.method == 'previous':
-      return core.std.FrameEval(self.clip, self.previous, prop_src=self.clip)
-    return core.std.FrameEval(self.clip, self.interpolate, prop_src=self.clip)
+      return core.std.FrameEval(self.clip, self.previous, prop_src=self.stats)
+    return core.std.FrameEval(self.clip, self.interpolate, prop_src=self.stats)

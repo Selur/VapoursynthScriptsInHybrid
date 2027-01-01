@@ -34,7 +34,7 @@ def fadein(inputClip: vs.VideoNode, fadeframes: int, limited: bool | None = None
 	blank = _black(inputClip, limited)
 	fade_frames = []
 	for i in range(inputClip.num_frames):
-		if (i > fadeframes) :
+		if (i >= fadeframes) :
 			fade_frames.append(inputClip[i])
 		else :
 			fade_frames.append(core.std.Merge(clipa=inputClip[i], clipb=blank, weight=[(fadeframes-i)/fadeframes]))

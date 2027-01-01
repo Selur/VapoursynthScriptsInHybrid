@@ -6,6 +6,11 @@ import functools
 import misc
 
 
+def _position(n: int, lower: int, upper: int) -> float:
+    '''Position of frame n in the interval, 0 to 1; an interval of one frame is at its end.'''
+    return (n-lower)/(upper-lower) if upper > lower else 1.0
+
+
 class Crossfade:
     '''
     Crossfades from one function into other on a clip.
@@ -34,7 +39,7 @@ class Crossfade:
         return core.std.Merge(
                                 self.function1(clip) if self.function1 is not None else clip,
                                 self.function2(clip) if self.function2 is not None else clip,
-                                (n-lower)/(upper-lower)
+                                _position(n, lower, upper)
                              )
 
      
@@ -56,7 +61,7 @@ class CrossfadeFromColor:
         self.color = color       
         
     def __call__(self, clip: vs.VideoNode, n: int, lower: int, upper: int) -> vs.VideoNode:
-        return core.std.Merge(clip.std.BlankClip(color=self.color), clip, (n-lower)/(upper-lower))
+        return core.std.Merge(clip.std.BlankClip(color=self.color), clip, _position(n, lower, upper))
 
         
 class CrossfadeToColor:
@@ -78,7 +83,7 @@ class CrossfadeToColor:
         self.color = color       
         
     def __call__(self, clip: vs.VideoNode, n: int, lower: int, upper: int) -> vs.VideoNode:
-        return core.std.Merge(clip, clip.std.BlankClip(color=self.color, length=1), (n-lower)/(upper-lower))
+        return core.std.Merge(clip, clip.std.BlankClip(color=self.color, length=1), _position(n, lower, upper))
 
 class Arguments:
     '''
@@ -115,7 +120,7 @@ class Arguments:
         set_out = dict()
         for key, value in self.set1.items():
             if self.types[key] is not None:
-                set_out[key] = value - ((n-lower)/(upper-lower) * self.diff[key])
+                set_out[key] = value - (_position(n, lower, upper) * self.diff[key])
                 set_out[key] = round(set_out[key],2) if self.types[key] == float else round(set_out[key])
             else:
                 set_out[key] = value 

@@ -43,7 +43,7 @@ def scope(clip: vs.VideoNode, audio: vs.AudioNode, mode: int = 2, placement: str
     mode: fw.scope mode, 0 trigger, 1 free-running, 2 scrolling, 3 X-Y; X-Y with mono audio falls back to scrolling.
     placement: 'above' or 'below' stacks a scope of `height` lines onto the picture, 'overlay_top' or 'overlay_bottom'
         draws the trace over the picture's top or bottom `height` lines.
-    height: scope height in pixels; default a quarter of the clip, mod 4, at least 64.
+    height: scope height in pixels; default a quarter of the clip, mod 4, at least 64; an overlay is at most as high as the clip.
     color: red, green and blue factors on the beam brightness.
     beam_size: beam diameter in pixels; default grows with the scope height (height / 34, between 1.5 and 8: 8 on a
         quarter of an HD picture), the fw.scope default of 2 is hardly visible there.
@@ -65,6 +65,8 @@ def scope(clip: vs.VideoNode, audio: vs.AudioNode, mode: int = 2, placement: str
         return clip
     if height is None:
         height = max(64, (clip.height // 4) & ~3)
+    if placement.startswith('overlay'):
+        height = min(height, clip.height)
     if beam_size is None:
         beam_size = min(8.0, max(1.5, height / 34))
     if mode == 3 and audio.num_channels < 2:
@@ -99,6 +101,8 @@ def scope(clip: vs.VideoNode, audio: vs.AudioNode, mode: int = 2, placement: str
     # full frame and merging all of it costs four times the strip on a 4K picture; the mask is the curved brightness
     mask = expr([trace], [f'{_CURVE} {1.0 if fmt.sample_type == vs.FLOAT else float((1 << fmt.bits_per_sample) - 1)} *'], format=gray)
     rest = clip.height - height
+    if rest == 0:
+        return core.std.MaskedMerge(clipa=clip, clipb=picture, mask=mask, first_plane=True)
     if placement == 'overlay_top':
         strip = core.std.MaskedMerge(clipa=core.std.Crop(clip=clip, bottom=rest), clipb=picture, mask=mask, first_plane=True)
         return core.std.StackVertical(clips=[strip, core.std.Crop(clip=clip, top=height)])

@@ -67,14 +67,15 @@ def fillWithRIFEM(clip: vs.VideoNode, start: int, end: int, rifeModel: int = 22,
     if sceneThresh > 0:
         pair = SCDetect(clip=pair, threshold=sceneThresh, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools)
 
-    pair = core.resize.Bicubic(pair, format=vs.RGBS, matrix_in_s="709")
+    # _Matrix=1 wins over the matrix of the source, so both conversions use the same one
+    pair = core.resize.Bicubic(pair.std.SetFrameProps(_Matrix=1), format=vs.RGBS)
 
     count = end - start + 1
     r = core.rife.RIFE(pair, model=rifeModel, factor_num=count + 1, factor_den=1,
                        tta=rifeTTA, uhd=rifeUHD, sc=sceneThresh > 0)
     r = core.resize.Bicubic(r, format=clip.format, matrix_s="709")
 
-    return r[1:count + 1]
+    return core.std.CopyFrameProps(r[1:count + 1], clip[start - 1], props=["_Matrix"])
 
 
 def hasGMFSSfortuna() -> bool:
@@ -96,7 +97,8 @@ def fillWithGMFSSUnionM(clip: vs.VideoNode, start: int, end: int, gmfssModel: in
 
     clip1 = core.std.AssumeFPS(clip, fpsnum=1, fpsden=1)
     pair = clip1[start - 1:start] + clip1[end + 1:end + 2]
-    pair = core.resize.Bicubic(pair, format=vs.RGBH, matrix_in_s="709")
+    # _Matrix=1 wins over the matrix of the source, so both conversions use the same one
+    pair = core.resize.Bicubic(pair.std.SetFrameProps(_Matrix=1), format=vs.RGBH)
 
     count = end - start + 1
     # sc_threshold=0 would flag every frame as a scene change and stop the
@@ -106,7 +108,7 @@ def fillWithGMFSSUnionM(clip: vs.VideoNode, start: int, end: int, gmfssModel: in
                       sc=sceneThresh > 0, **extra)
     r = core.resize.Bicubic(r, format=clip.format, matrix_s="709")
 
-    return r[1:count + 1]
+    return core.std.CopyFrameProps(r[1:count + 1], clip[start - 1], props=["_Matrix"])
 
 
 def fillWithSVPM(clip: vs.VideoNode, start: int, end: int, gpu: bool = False) -> vs.VideoNode:
@@ -224,18 +226,16 @@ def InsertSingle(clip: vs.VideoNode, afterEveryX: int = 2, method: str = "mv", r
                  sceneThresh: float = 0.15, gmfssModel: int = 0, debug: bool = False, scd_thscd1: float = 400.0, scd_thscd2: float = 130.0, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
     _check_yuv(clip, 'InsertSingle')
 
-    static_fill = fillWithMVTools(clip, tools=tools) if method == "mv" else None
-    if static_fill is not None:
-        static_fill = core.text.Text(static_fill, text="Interpolated", alignment=8)
+    last = clip.num_frames - 1
 
     def selectFunc(n: int) -> vs.VideoNode:
-        if n == 0 or n % afterEveryX != 0:
+        # The first and the last frame have no reference on one side.
+        if n == 0 or n >= last or n % afterEveryX != 0:
             return clip
 
-        if static_fill is not None:
-            return static_fill
-
-        if method == "svp":
+        if method == "mv":
+            insertFrame = _loop_single(clip, fillWithMVToolsM(clip, n, n, tools=tools))
+        elif method == "svp":
             insertFrame = fillWithSVP(clip, n)
         elif method == "svp_gpu":
             insertFrame = fillWithSVP(clip, n, gpu=True)
@@ -246,7 +246,9 @@ def InsertSingle(clip: vs.VideoNode, afterEveryX: int = 2, method: str = "mv", r
         else:
             raise vs.Error('InsertSingle: Unknown method ' + str(method))
 
-        return core.text.Text(insertFrame, text="Interpolated", alignment=8)
+        if debug:
+            return core.text.Text(insertFrame, text="Interpolated", alignment=8)
+        return insertFrame
 
     return core.std.FrameEval(clip, selectFunc)
 
@@ -258,12 +260,13 @@ def ReplaceSingle(clip: vs.VideoNode, frameList: Sequence[int], method: str = "m
     # Set lookup instead of a linear scan per frame.
     frameSet = frozenset(frameList)
 
-    static_fill = fillWithMVTools(clip, tools=tools) if method == "mv" else None
+    last = clip.num_frames - 1
 
     def selectFunc(n: int) -> vs.VideoNode:
-        if n in frameSet:
-            if static_fill is not None:
-                insertFrame = static_fill
+        # The first and the last frame have no reference on one side.
+        if n in frameSet and 0 < n < last:
+            if method == "mv":
+                insertFrame = _loop_single(clip, fillWithMVToolsM(clip, n, n, tools=tools))
             elif method == "svp":
                 insertFrame = fillWithSVP(clip, n)
             elif method == "svp_gpu":
@@ -497,9 +500,10 @@ def ReplaceFlagged(clip: vs.VideoNode, ranges: Optional[Sequence[Tuple[int, int]
 
 def _shift(clip: vs.VideoNode, k: int) -> vs.VideoNode:
     """clip moved by k frames, same length, edges clamped."""
+    num_frames = clip.num_frames
+    k = max(1 - num_frames, min(num_frames - 1, k))
     if k == 0:
         return clip
-    num_frames = clip.num_frames
     if k > 0:
         return clip[k:] + clip[num_frames - 1:] * k
     return clip[:1] * (-k) + clip[:num_frames + k]

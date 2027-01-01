@@ -3,6 +3,7 @@ from typing import Mapping, Optional, Sequence
 import vapoursynth as vs
 from vapoursynth import core
 from misc import get_mv
+from duplicate_aware import with_difference
 
 '''
 call using:
@@ -12,6 +13,8 @@ fdf = FillDuplicateFrames(clip, debug=True, thresh=0.001, method='SVP')
 //fdf = FillDuplicateFrames(clip, debug=True, thresh=0.001, method='MV')
 //fdf = FillDuplicateFrames(clip, debug=True, thresh=0.001, method='RIFE')
 clip = fdf.out
+
+method: 'SVP' or 'svp_gpu' (SVP on the GPU), 'SVPCPU' or 'svp' (SVP on the CPU), 'RIFE', 'MV'
 
 Replaces duplicate frames with interpolations.
 mode:
@@ -38,6 +41,8 @@ class FillDuplicateFrames:
       self.thresh = thresh
       self.debug = debug
       self.method = method
+      # 'SVP' and 'svp_gpu' run on the GPU, 'svp' and 'SVPCPU' on the CPU
+      self.kind = 'svp_gpu' if method == 'SVP' else {'svpcpu': 'svp'}.get(method.lower(), method.lower())
       # (interpolated clip, start, end) of the last interpolation, replaced as a whole so FrameEval threads never see a mixed state
       self.cache = None
       self.sceneThr = sceneThr
@@ -45,7 +50,7 @@ class FillDuplicateFrames:
       self.rifeModel = rifeModel
       self.rifeTTA = rifeTTA
       self.rifeUHD = rifeUHD
-      self.clip = core.std.PlaneStats(clip, clip[0]+clip)
+      self.clip = with_difference(clip)
       self.mode = mode
       self.frames = frames
 
@@ -106,9 +111,9 @@ class FillDuplicateFrames:
   def interpolateWithSVP(self, clip: vs.VideoNode, n: int, start: int, end: int) -> vs.VideoNode:   
     if clip.format.id != vs.YUV420P8:
       raise ValueError(f'FillDuplicateFrames: "clip" needs to be YUV420P8 when using \'{self.method}\'!')
-    if self.method.lower() == 'svp_gpu' or self.method == 'SVP':
+    if self.kind == 'svp_gpu':
       super = core.svp1.Super(clip,"{gpu:1}")
-    else: # self.method == 'SVPCPU':
+    else:
       super = core.svp1.Super(clip,"{gpu:0}")
     vectors = core.svp1.Analyse(super["clip"],super["data"],clip,"{}")
     num = end - start
@@ -160,7 +165,7 @@ class FillDuplicateFrames:
     #interpolating two frame clip  into end-start+1 fps
     clip = self.clip[start] + self.clip[end]
     clip = clip.std.AssumeFPS(fpsnum=1, fpsden=1)
-    if self.method.lower() == 'svp' or self.method == 'SVPcpu' or self.method == 'svp_gpu':  
+    if self.kind in ('svp', 'svp_gpu'):
       return self.interpolateWithSVP(clip, n, start, end)
     elif self.method.lower() == 'rife':
       return self.interpolateWithRIFE(clip, n, start, end)
@@ -210,7 +215,7 @@ class FillDuplicateFrames:
     #interpolating two frame clip  into end-start+1 fps
     clip = self.clip[start] + self.clip[end]
     clip = clip.std.AssumeFPS(fpsnum=1, fpsden=1)
-    if self.method == 'svp_gpu' or self.method == 'svp':  
+    if self.kind in ('svp', 'svp_gpu'):
       return self.interpolateWithSVP(clip, n, start, end)
     elif self.method.lower() == 'rife':
       return self.interpolateWithRIFE(clip, n, start, end)
@@ -238,7 +243,7 @@ class FillDuplicateFrames:
     #interpolating two frame clip  into end-start+1 fps
     clip = self.clip[start] + self.clip[end]
     clip = clip.std.AssumeFPS(fpsnum=1, fpsden=1)
-    if self.method.lower() == 'svp_gpu' or self.method.lower() == 'svp':  
+    if self.kind in ('svp', 'svp_gpu'):
       return self.interpolateWithSVP(clip, n, start, end)
     elif self.method.lower() == 'rife':
       return self.interpolateWithRIFE(clip, n, start, end)

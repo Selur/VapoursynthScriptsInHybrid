@@ -34,7 +34,9 @@ def ChangeFPS(clip: vs.VideoNode, target_fps_num: int, target_fps_den: int = 1) 
     )
 
     # FrameEval with the precomputed lookup
-    return core.std.FrameEval(
+    converted = core.std.FrameEval(
         attribute_clip,
         functools.partial(frame_adjuster, clip=clip, lookup=lookup)
     )
+    # the frames carry the duration of the source
+    return core.std.AssumeFPS(converted, fpsnum=target_fps_num, fpsden=target_fps_den)

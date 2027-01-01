@@ -65,8 +65,15 @@ def load(script: str, output_map: Dict[str, int], wanted: List[str]) -> Dict[str
             raise InspectError("output %d ('%s') is no video clip" % (index, name))
         if node.format is None or node.width == 0 or node.height == 0:
             raise InspectError("output %d ('%s') has a variable format or size" % (index, name))
-        nodes[name] = node
+        nodes[name] = whole_frames(node, node.height)
     return nodes
+
+
+def whole_frames(node: vs.VideoNode, height: int) -> vs.VideoNode:
+    '''The clip without the field flag when its own or the output height does not split into two fields: resize rejects these.'''
+    if height % 2 or node.height % (2 << node.format.subsampling_h):
+        return core.std.RemoveFrameProps(node, '_FieldBased')
+    return node
 
 
 def clip_info(node: vs.VideoNode, index: int) -> Dict[str, Any]:
@@ -156,13 +163,13 @@ def to_rgb(node: vs.VideoNode, info: Dict[str, Any], crop: List[int], square: bo
                             'src_left': left, 'src_top': top, 'src_width': width, 'src_height': height}
     if node.format.color_family == vs.YUV:
         args['matrix_in'] = info['matrix']
-    return core.resize.Bicubic(node, **args)
+    return core.resize.Bicubic(whole_frames(node, out_height), **args)
 
 
 def to_gray8(y: vs.VideoNode, info: Dict[str, Any], crop: List[int], square: bool, max_width: int) -> vs.VideoNode:
     left, top, width, height, out_width, out_height = target_size(info, crop, square, max_width)
-    return core.resize.Bicubic(y, width=out_width, height=out_height, format=vs.GRAY8, range_s='full', src_left=left,
-                               src_top=top, src_width=width, src_height=height)
+    return core.resize.Bicubic(whole_frames(y, out_height), width=out_width, height=out_height, format=vs.GRAY8, range_s='full',
+                               src_left=left, src_top=top, src_width=width, src_height=height)
 
 
 def png_chunk(kind: bytes, data: bytes) -> bytes:

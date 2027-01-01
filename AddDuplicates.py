@@ -18,27 +18,20 @@ def addDup(clip: vs.VideoNode, thresh: float = 0.3, debug: bool = False) -> vs.V
     if clip.format.color_family != vs.YUV and clip.format.color_family != vs.GRAY:
         raise ValueError("addDup: Only YUV or GRAY input clips are supported.")
 
-    # Create shifted versions of the clip for frame difference calculation
-    prev = core.std.Trim(clip, 0, clip.num_frames - 1)  # Frame N-1
-    curr = core.std.Trim(clip, 1, clip.num_frames)      # Frame N
+    # Frame n of prev is frame n-1 of the clip
+    prev = clip[0] + clip
 
     # Calculate framewise difference between consecutive frames
-    diffclip = core.std.PlaneStats(curr, prev)
+    diffclip = core.std.PlaneStats(clip, prev)
 
     def selectFunc(n: int, f: vs.VideoFrame) -> vs.VideoNode:
-        diff = f.props['PlaneStatsDiff']
-        if diff > thresh:
+        # The first frame has no previous for comparison
+        diff = f.props['PlaneStatsDiff'] if n > 0 else 1.0
+        if n == 0 or diff > thresh:
             return clip.std.SetFrameProps(_DupApplied=False, _Diff=diff)
-        else:
-            modified = addingDups(clip, n + 1)  # n+1 because diffclip starts from frame 1
-            return modified.std.SetFrameProps(_DupApplied=True, _Diff=diff)
+        return prev.std.SetFrameProps(_DupApplied=True, _Diff=diff)
 
-    # Apply the frame selection logic using FrameEval, aligned with original clip
-    result = core.std.FrameEval(curr, selectFunc, prop_src=diffclip)
-
-    # Prepend the first frame which has no previous for comparison
-    first_frame = core.std.Trim(clip, 0, 1).std.SetFrameProps(_DupApplied=False, _Diff=1.0)
-    return core.std.Splice([first_frame, result], mismatch=True)
+    return core.std.FrameEval(clip, selectFunc, prop_src=diffclip)
 
 
 def addingDups(clip: vs.VideoNode, insert_at: int) -> vs.VideoNode:
@@ -57,9 +50,11 @@ def addingDups(clip: vs.VideoNode, insert_at: int) -> vs.VideoNode:
 
     pre = core.std.Trim(clip, 0, insert_at - 1)              # Frames before insertion
     dup = core.std.Trim(clip, insert_at - 1, insert_at - 1)  # Duplicate of previous frame
-    post = core.std.Trim(clip, insert_at + 1, None)          # Frames after the one being replaced
+    parts = [pre, dup]
+    if insert_at + 1 < clip.num_frames:
+        parts.append(core.std.Trim(clip, insert_at + 1, None))  # Frames after the one being replaced
 
-    return core.std.Splice([pre, dup, post], mismatch=True)
+    return core.std.Splice(parts, mismatch=True)
 
 
 def addingMultipleDups(clip: vs.VideoNode, positions: list[int]) -> vs.VideoNode:

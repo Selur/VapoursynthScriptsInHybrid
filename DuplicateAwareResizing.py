@@ -4,6 +4,7 @@ import os
 import sys
 from vapoursynth import core
 from typing import List
+from duplicate_aware import DuplicateRuns, with_difference
 
 try:
   from vsgan import EGVSR, ESRGAN
@@ -44,13 +45,7 @@ def daResizer(clip:         vs.VideoNode,
 class DAResizer:
   # constructor
   def __init__(self, clip: vs.VideoNode, tWidth: int, tHeight: int, thresh: float=0.001, method: str='Bicubic', vsgan_models: List[str]=None, debug: bool=False, device_index: int=0) -> None:
-    if clip.format.id == vs.RGBH:
-      clip = core.resize.Bicubic(clip=clip, format=vs.RGBS)
-      clip = core.std.PlaneStats(clip, clip[0]+clip)
-      clip = core.resize.Bicubic(clip=clip, format=vs.RGBH)
-      self.clip = clip
-    else:
-      self.clip = core.std.PlaneStats(clip, clip[0]+clip)
+    self.clip = with_difference(clip)
     self.thresh = thresh
     self.debug = debug
     self.method = method
@@ -62,6 +57,15 @@ class DAResizer:
       raise ValueError(f'DAResizer: "method" \'{self.method}\' called while not setting a model!')
     if self.method == 'VSGAN':
       self.upscaled = self.vsganResize()
+    else:
+      # apply generig resizer by method
+      resize_method = getattr(self.clip.resize, self.method, None)
+      if resize_method is None:
+        raise ValueError(f'DAResizer: Unknown "method" \'{self.method}\' called!')
+      self.upscaled = resize_method(width=self.tWidth, height=self.tHeight)
+    # the cache has to be on: duplicates request the frame of their run start again
+    core.std.SetVideoCache(self.upscaled, mode=1)
+    self.runs = DuplicateRuns(self.clip, thresh)
 
   # VSGAN networks over the whole clip, set up once; frames are only computed when requested
   def vsganResize(self) -> vs.VideoNode:
@@ -80,7 +84,7 @@ class DAResizer:
     return core.resize.Bicubic(clip=resized, format=inFormat, range_s="full")
 
   def daResize(self, n: int, f: vs.VideoFrame) -> vs.VideoNode:
-    out = self.resize(n)
+    out = self.upscaled[self.runs.start(n, f)]
     if self.debug:
       if out.format.id == vs.RGBH:
         out = core.resize.Bicubic(clip=out, format=vs.RGBS)   
@@ -90,27 +94,6 @@ class DAResizer:
         out = core.text.Text(clip=out, text="avg: "+str(f.props['PlaneStatsDiff']),alignment=8)            
     return out
 
-  def resize(self, n: int) -> vs.VideoNode:
-    if self.is_duplicate(n):
-      return self.previous
-    
-    if self.method == 'VSGAN':
-      resized = self.upscaled[n]
-      self.previous = resized
-      return resized
-      
-    # apply generig resizer by method 
-    resize_method = getattr(self.clip[n].resize, self.method, None)
-    if resize_method is None:
-      raise ValueError(f'DAResizer: Unknown "method" \'{self.method}\' called!')   
-    resized = resize_method(width=self.tWidth, height=self.tHeight)
-    self.previous = resized
-    return resized
-  
-  def is_duplicate(self, n: int) -> bool:
-    # first frame can't be a duplicate, after that check agains the threshold
-    return n != 0 and self.clip.get_frame(n).props['PlaneStatsDiff'] <= self.thresh
-  
   @property
   def out(self) -> vs.VideoNode:
     # this only works on YUV atm. needs to be adjusted for VSGAN&co

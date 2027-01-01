@@ -618,9 +618,11 @@ def _show(final: vs.VideoNode, source: vs.VideoNode, show: str, mask_clips: Dict
 
     def pad(clip: vs.VideoNode, w: int, h: int) -> vs.VideoNode:
         dw, dh = w - clip.width, h - clip.height
+        # half of the border, rounded down to whole chroma pixels
+        left = dw // 2 >> clip.format.subsampling_w << clip.format.subsampling_w
+        top = dh // 2 >> clip.format.subsampling_h << clip.format.subsampling_h
         if dw > 0 or dh > 0:
-            clip = core.std.AddBorders(clip, max(dw, 0) // 2, max(dw, 0) - max(dw, 0) // 2, max(dh, 0) // 2,
-                                       max(dh, 0) - max(dh, 0) // 2, color=gray)
+            clip = core.std.AddBorders(clip, left, dw - left, top, dh - top, color=gray)
         return clip
 
     w, h = max(src.width, final.width), max(src.height, final.height)
