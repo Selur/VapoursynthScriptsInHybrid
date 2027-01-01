@@ -651,7 +651,7 @@ tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
         bv, fv = [], []
 
         kw = dict(search=asearch, blksize=ablksize, overlap=aoverlap,
-                chroma=chroma, truemotion=truemotion, pglobal=pglobal)
+                chroma=chroma, truemotion=truemotion, global_=pglobal)  # mvtools' own pglobal is a penalty
         if asearchparam is not None:
           kw['searchparam'] = asearchparam
 
