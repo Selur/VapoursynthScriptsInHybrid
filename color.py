@@ -69,7 +69,7 @@ def Tweak(clip: vs.VideoNode, hue: Optional[float] = None, sat: Optional[float] 
         else:
             expression = "x {} * {} + 0.0 max 1.0 min".format(cont, bright)
 
-            clip = EXPR(clip, expr=[expression, "", ""])
+            clip = EXPR(clip, expr=[expression] + [""] * (clip.format.num_planes - 1))
 
     return clip
 
@@ -184,7 +184,8 @@ def Tweak(clip: vs.VideoNode, hue: Optional[float] = None, sat: Optional[float] 
 #########################################################################################
 
 def sine_expr(expr: str) -> str:
-    return f'{expr} pi * 0.5 * sin'
+    # std.Expr has no pi constant
+    return f'{expr} {math.pi} * 0.5 * sin'
     
 def SmoothLevels(
     input: vs.VideoNode,
@@ -263,7 +264,9 @@ def SmoothLevels(
 
     # Build expressions
     denom = input_high - input_low + (1 if input_high == input_low else 0)
-    exprY = f'x {input_low} - {denom} / {1/gamma} pow {output_high - output_low} * {output_low} +'
+    # a negative base has no real power for a fractional exponent
+    base_guard = '' if (1/gamma).is_integer() else '0 max '
+    exprY = f'x {input_low} - {denom} / {base_guard}{1/gamma} pow {output_high - output_low} * {output_low} +'
     
     if chroma > 0 and not is_gray:
         scaleC = ((output_high - output_low) / denom + 100/chroma - 1) / (100/chroma)
@@ -305,7 +308,9 @@ def SmoothLevels(
         exprP = f'x {protect} <= 0 x {protect+scale_val} >= 1 x {protect} - {scale_val} / abs ? ?'
 
     # Processing pipeline
-    limitI = EXPR(input, expr=[f'x {input_low} max {input_high} min']) if limiter in (1, 3) else input
+    # float chroma is centred on 0, the luma limits do not apply to it
+    limit_chroma = [''] if is_float and input.format.num_planes > 1 else []
+    limitI = EXPR(input, expr=[f'x {input_low} max {input_high} min'] + limit_chroma) if limiter in (1, 3) else input
     
     full_expr = exprL + ' ' + exprP + ' * ' + exprY + ' x - * x +'
     level = EXPR(limitI, expr=[full_expr] if chroma <= 0 or is_gray else [full_expr, exprC])
@@ -317,16 +322,21 @@ def SmoothLevels(
     process = RemoveGrain(diff)
     
     if useDB:
-        deband_expr = f'x {neutral[1]} - {Mfactor} / {neutral[1]} +'
+        deband_expr = [f'x {neutral[1]} - {Mfactor} / {neutral[1]} +']
+        if is_float:
+            # float luma is debanded within 0..1, so its difference is centred on 0.5 meanwhile
+            deband_expr = [f'x {Mfactor} / 0.5 +'] + deband_expr * (input.format.num_planes > 1)
         deband = pick_tool(tools, 'f3kdb', ('vszip', 'neo_smo', 'neo_f3kdb', 'f3kdb'), f3kdb_usable) or 'f3kdb'
         use_vszip = deband == 'vszip'
         if not use_vszip:
             deband_func = f3kdb_function(deband)
 
         def _deband(clip: vs.VideoNode) -> vs.VideoNode:
-            deband_in = EXPR(clip, expr=[deband_expr])
+            deband_in = EXPR(clip, expr=deband_expr)
             if use_vszip:
                 out = core.vszip.DebandF3K(deband_in, grain=[0, 0])
+                if is_float:
+                    out = EXPR(out, expr=['x 0.5 -'] + [''] * (out.format.num_planes > 1))
                 if out.format.bits_per_sample != bits:
                     fmt = core.query_video_format(
                         out.format.color_family, out.format.sample_type,
@@ -366,7 +376,7 @@ def SmoothLevels(
     Slevel = smode_handlers.get(Smode, lambda: level)()
 
     # Output limiting
-    limitO = EXPR(Slevel, expr=[f'x {output_low} max {output_high} min']) if limiter >= 2 else Slevel
+    limitO = EXPR(Slevel, expr=[f'x {output_low} max {output_high} min'] + limit_chroma) if limiter >= 2 else Slevel
 
     # Restore chroma if needed
     if input_orig is not None:
@@ -389,6 +399,8 @@ def HighBitDepthHistogram(clip: vs.VideoNode, method: str = "Classic") -> vs.Vid
 
     if method not in {"Classic", "Levels", "Color", "Color2", "Luma"}:
         raise ValueError(f"Unsupported histogram method: {method}")
+    if method == "Color" and clip.format.color_family == vs.GRAY:
+        raise ValueError("Histogram method 'Color' does not support GRAY clips.")
 
     original_format = clip.format
 
@@ -478,6 +490,7 @@ def AutoGain(
     ema_alpha: float = 0.15,
     scd_thscd1: float = 400.0,
     scd_thscd2: float = 130.0,
+    sc_reset: bool = True,
     tools: Optional[Mapping[str, str]] = None
 ) -> vs.VideoNode:
     """
@@ -487,7 +500,7 @@ def AutoGain(
     while avoiding flicker caused by frame-to-frame variations or scene changes.
 
     Features:
-    - Scene-aware: resets EMA at scene boundaries using SCDetect.
+    - Scene-aware: resets EMA at scene boundaries using SCDetect, unless sc_reset is off.
     - EMA smoothing: smooths scale and offset within a scene for temporal consistency.
     - Dynamic EMA: automatically reduces smoothing speed if gain_limit is high.
     - Scale clamping: prevents extreme dynamic range swings.
@@ -505,6 +518,9 @@ def AutoGain(
         Threshold for scene detection (SCDetect). Lower = more sensitive.
     - ema_alpha: float [0–1]
         Base EMA smoothing coefficient. Smaller = slower, smoother adjustment.
+    - sc_reset: bool
+        If True, start over at every scene change; if False, the smoothing runs on across scene changes
+        and sc_threshold has no effect.
 
     Returns:
     - vs.VideoNode: Processed clip with adjusted dynamic range, original planes preserved.
@@ -528,19 +544,19 @@ def AutoGain(
         stats = core.std.PlaneStats(Y)
         keys = ("PlaneStatsMin", "PlaneStatsMax", "PlaneStatsAverage")
 
-    sc = SCDetect(Y, threshold=sc_threshold, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools)
-    prop_src = core.std.CopyFrameProps(sc, stats)
+    prop_src = stats
+    if sc_reset:
+        sc = SCDetect(Y, threshold=sc_threshold, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools)
+        prop_src = core.std.CopyFrameProps(stats, sc, props=["_SceneChangePrev"])
 
-    # Slower EMA for higher gain limits to reduce flicker
-    effective_alpha = ema_alpha / max(gain_limit, 0.01)
-    state = {"scale": 1.0, "offset": 0.0, "first": True}
+    # Slower EMA for higher gain limits to reduce flicker; above 1 it would overshoot
+    effective_alpha = min(max(ema_alpha / max(gain_limit, 0.01), 0.0), 1.0)
     w = max(min(strength, 1.0), 0.0)
     EXPR = get_expr(tools)
 
-    def apply_gain(n: int, f: vs.VideoFrame) -> vs.VideoNode:
-        mn, mx, avg = (f.props.get(k, None) for k in keys)
-        if mn is None or mx is None or avg is None:
-            return Y
+    def target(n: int, f: list[vs.VideoFrame]) -> vs.VideoFrame:
+        """Scale and offset of one frame, weighted for the EMA, and the weight left for the frames before it."""
+        mn, mx, avg = (f[1].props[k] for k in keys)
         avg *= peak  # average in sample values
 
         rng = mx - mn
@@ -556,17 +572,36 @@ def AutoGain(
             tgt_o = -tgt_s * mn
 
         # reset at scene changes, EMA within a scene
-        if state["first"] or f.props.get("_SceneChangePrev", 0) > 0:
-            state["scale"], state["offset"], state["first"] = tgt_s, tgt_o, False
-        else:
-            state["scale"] = state["scale"] * (1 - effective_alpha) + tgt_s * effective_alpha
-            state["offset"] = state["offset"] * (1 - effective_alpha) + tgt_o * effective_alpha
+        weight = 1.0 if n == 0 or sc_reset and f[1].props.get("_SceneChangePrev", 0) > 0 else effective_alpha
+        out = f[0].copy()
+        out.props["scale"], out.props["offset"], out.props["rest"] = tgt_s * weight, tgt_o * weight, 1.0 - weight
+        return out
 
-        s, o = state["scale"], state["offset"]
+    def join(n: int, f: list[vs.VideoFrame]) -> vs.VideoFrame:
+        """Adds the window before this one, weighted with what this one leaves for it."""
+        out = f[0].copy()
+        rest = f[0].props["rest"]
+        for key in ("scale", "offset"):
+            out.props[key] = f[0].props[key] + rest * f[1].props[key]
+        out.props["rest"] = rest * f[1].props["rest"]
+        return out
+
+    # The EMA without a state kept between frames: every step doubles the window of preceding frames, up to the scene
+    # change, the clip start or a negligible rest, so the result does not depend on the order of the requests.
+    blank = core.std.BlankClip(Y, width=16, height=16, format=vs.GRAY8, keep=True)
+    ema = core.std.ModifyFrame(blank, [blank, prop_src], target)
+    window = 1
+    while window < Y.num_frames and (1.0 - effective_alpha) ** window > 1e-8:
+        before = (ema[0] * window + ema)[:Y.num_frames]
+        ema = core.std.ModifyFrame(ema, [ema, before], join)
+        window *= 2
+
+    def apply_gain(n: int, f: vs.VideoFrame) -> vs.VideoNode:
+        s, o = f.props["scale"], f.props["offset"]
         # y = x * s + o, mixed with the original by strength
         return EXPR([Y], expr=[f"x {s:.8f} * {o:.8f} + {w:.8f} * x {1.0 - w:.8f} * +"])
 
-    Y_adj = core.std.FrameEval(Y, eval=apply_gain, prop_src=prop_src)
+    Y_adj = core.std.FrameEval(Y, eval=apply_gain, prop_src=ema)
 
     if fmt.num_planes == 1:
         return Y_adj
@@ -583,6 +618,7 @@ def AutoGainZ(
     ema_alpha: float = 0.15,
     scd_thscd1: float = 400.0,
     scd_thscd2: float = 130.0,
+    sc_reset: bool = True,
     tools: Optional[Mapping[str, str]] = None
 ) -> vs.VideoNode:
     """
@@ -590,7 +626,7 @@ def AutoGainZ(
     """
     tools = dict(tools or {})
     tools['planestats'] = 'vszip'
-    return AutoGain(clip, gain_limit, strength, darken, sc_threshold, ema_alpha, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools)
+    return AutoGain(clip, gain_limit, strength, darken, sc_threshold, ema_alpha, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, sc_reset=sc_reset, tools=tools)
 
 
 
@@ -722,7 +758,7 @@ def tm(clip: vs.VideoNode, source_peak: float, desat: int = 50,lin: bool = True,
 
 def hablehdr10tosdr(clip: vs.VideoNode, source_peak: int = 1000, desat: int = 50, tFormat: Union[int, vs.PresetVideoFormat] = vs.YUV420P8, tMatrix: str = "709", tRange: str = "limited", color_loc: str = "center", f_a: float = 0.0, f_b: float = 0.75, show_satmask: bool = False,lin: bool = True,show_clipped: bool = False, tools: Optional[Mapping[str, str]] = None)  -> vs.VideoNode:
   core = vs.core
-  clip=core.resize.Bicubic(clip=clip, format=vs.RGBS, filter_param_a=f_a, filter_param_b=f_b, range_in_s="limited", matrix_in_s="2020ncl", primaries_in_s="2020", primaries_s="2020", transfer_in_s="st2084", transfer_s="linear",dither_type="none", nominal_luminance=1000)
+  clip=core.resize.Bicubic(clip=clip, format=vs.RGBS, filter_param_a=f_a, filter_param_b=f_b, range_in_s="limited", matrix_in_s="2020ncl", primaries_in_s="2020", primaries_s="2020", transfer_in_s="st2084", transfer_s="linear",dither_type="none", nominal_luminance=source_peak)
   clip=tm(clip=clip,source_peak=source_peak,desat=desat,show_satmask=show_satmask,lin=lin,show_clipped=show_clipped,tools=tools) 
   return _hdr10tosdr_output(clip, tFormat, tMatrix, tRange, color_loc, f_a, f_b)
 
@@ -796,7 +832,7 @@ def tm_simple(clip: vs.VideoNode, source_peak: float, tools: Optional[Mapping[st
    
 def simplehdr10tosdr(clip: vs.VideoNode, source_peak: int = 1000, tFormat: Union[int, vs.PresetVideoFormat] = vs.YUV420P8, tMatrix: str = "709", tRange: str = "limited", color_loc: str = "center", f_a: float = 0.0, f_b: float = 0.75, tools: Optional[Mapping[str, str]] = None)  -> vs.VideoNode:
   core = vs.core
-  clip=core.resize.Bicubic(clip=clip, format=vs.RGBS,filter_param_a=f_a,filter_param_b=f_b, range_in_s="limited", matrix_in_s="2020ncl", primaries_in_s="2020", primaries_s="2020", transfer_in_s="st2084", transfer_s="linear",dither_type="none", nominal_luminance=1000)
+  clip=core.resize.Bicubic(clip=clip, format=vs.RGBS,filter_param_a=f_a,filter_param_b=f_b, range_in_s="limited", matrix_in_s="2020ncl", primaries_in_s="2020", primaries_s="2020", transfer_in_s="st2084", transfer_s="linear",dither_type="none", nominal_luminance=source_peak)
   clip=tm_simple(clip=clip,source_peak=source_peak,tools=tools)
   return _hdr10tosdr_output(clip, tFormat, tMatrix, tRange, color_loc, f_a, f_b)
   
@@ -860,12 +896,13 @@ def ClipRGB(clip: vs.VideoNode, min8: int = 16, max8: int = 235, tools: Optional
     if not clip.format.color_family == vs.RGB:
         raise ValueError("ClipRGB: input must be RGB")
 
-    bits = clip.format.bits_per_sample
-    peak = (1 << bits) - 1
-
-    # Scale user-defined 8-bit min/max to current bit depth
-    lo = int(round(min8 * peak / 255))
-    hi = int(round(max8 * peak / 255))
+    # Scale user-defined 8-bit min/max to the sample range of the clip
+    if clip.format.sample_type == vs.FLOAT:
+        lo, hi = min8 / 255, max8 / 255
+    else:
+        peak = (1 << clip.format.bits_per_sample) - 1
+        lo = int(round(min8 * peak / 255))
+        hi = int(round(max8 * peak / 255))
 
     EXPR = get_expr(tools)
     expr = f'x {lo} max {hi} min'

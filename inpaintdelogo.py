@@ -545,7 +545,9 @@ def _analyze(inyv12: vs.VideoNode, imgmask: vs.VideoNode, analyze: int, th: int,
     w, h = inyv12.width, inyv12.height
     if os.path.isfile(npz) and not reanalyze:
         with numpy.load(npz) as data:
-            if int(data['version']) == _VERSION and tuple(int(v) for v in data['size']) == (w, h):
+            # a grey analysis holds no chroma logo; files without the flag have an empty chroma alpha then
+            no_chroma = bool(data['grey']) if 'grey' in data.files else not data['au'].any()
+            if int(data['version']) == _VERSION and tuple(int(v) for v in data['size']) == (w, h) and (grey or not no_chroma):
                 return {k: data[k].copy() for k in _LOGO_KEYS}
     frames = _analysis_frames(inyv12, analyze, imgmask, th, noborder, grey, logo_id, reanalyze)
     sel = _pick(inyv12, frames)
@@ -561,7 +563,7 @@ def _analyze(inyv12: vs.VideoNode, imgmask: vs.VideoNode, analyze: int, th: int,
         color = core.std.CropAbs(full, w, h, 0, 0)
         uva = _to_array(core.resize.Spline36(_plane(core.std.CropAbs(full, w, h, 0, h), 0), w // 2, h // 2))
         res.update(cu=_to_array(_plane(color, 1)), cv=_to_array(_plane(color, 2)), au=uva, av=uva.copy())
-    arrays: Dict[str, Any] = dict(res, version=_VERSION, size=numpy.array([w, h]))
+    arrays: Dict[str, Any] = dict(res, version=_VERSION, size=numpy.array([w, h]), grey=grey)
     # written next to the target and renamed, so a job waiting for the file never reads it half-written
     tmp = npz[:-4] + '.tmp.npz'
     numpy.savez(tmp, **arrays)
@@ -1399,7 +1401,10 @@ def InpaintDelogo(clp: vs.VideoNode, mask: Union[str, vs.VideoNode, None] = None
         from addGrain import GrainFactory3
         strength = {1: (1, 0, 0), 2: (2, 1, 1), 3: (2, 2, 2)}[GrainPP]
         grained = GrainFactory3(out, g1str=strength[0], g2str=strength[1], g3str=strength[2], temp_avg=60, tools=_tools)
-        out = _overlay(out, grained, _balloon_gr(basemask, 3))
+        # without a static mask the base mask is empty and the dynamic one marks the delogoed pixels
+        static_mask = not dynmask or dynmask == 2 and mode == 'both'
+        grain_mask = _balloon_gr(basemask, 3) if static_mask else _mtballoon_gr(target if mode == 'inpaint' else dyn_mask, 3)
+        out = _overlay(out, grained, grain_mask)
 
     delogo_pp = out
     if mShow:

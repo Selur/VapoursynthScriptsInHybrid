@@ -117,6 +117,8 @@ def classic(clip: vs.VideoNode, strength: int = 500, tr: int = 6, denoise: bool 
         raise TypeError("vs_temporalfix: Clip must be a vapoursynth clip.")
     if clip.format.id == vs.PresetVideoFormat.NONE or clip.width == 0 or clip.height == 0:
         raise TypeError("vs_temporalfix: Clip must have constant format and dimensions.")
+    if clip.num_frames < 4:
+        raise ValueError("vs_temporalfix: Clip must be at least 4 frames long.")
     if not isinstance(strength, int):
         raise TypeError("vs_temporalfix: Strength must be an integer.")
     if strength < 0:

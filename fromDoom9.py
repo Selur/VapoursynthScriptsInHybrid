@@ -11,7 +11,7 @@ except ImportError:
 
 from misc import get_mv, SCDetect
 from color import LimitFilter
-from helpers import NLMeans, expr_backend, get_expr, pick_tool, shift_clip, tool_function, zsmooth_namespace, get_tcanny
+from helpers import CAS, NLMeans, expr_backend, get_expr, pick_tool, shift_clip, tool_function, zsmooth_namespace, get_tcanny
 
 def _boxblur_fn(tools: Optional[Mapping[str, str]] = None) -> Callable[..., vs.VideoNode]:
     """Pick the BoxBlur: tools['boxblur'], else vszip, else std."""
@@ -59,9 +59,11 @@ def DeStripe(clip: vs.VideoNode, rad: int=2, offset: int=0, thr: int=256, vertic
 
     # The soft threshold sqrt(thr) and the +1 terms are 8-bit pixel units, scaled linearly so every bit depth gives the same result
     shift = clip.format.bits_per_sample - 8
-    unit = 1 << shift
+    unit, mid = 1 << shift, 128 << shift
+    if clip.format.sample_type == vs.FLOAT:
+        # MakeDiff on float has no offset
+        unit, mid = 1 / 255, 0
     soft = (math.sqrt(thr) if thr >= 1 else thr) * unit
-    mid = 128 << shift
 
     if vertical:
         clip = core.std.Transpose(clip)
@@ -93,7 +95,7 @@ def DeStripe(clip: vs.VideoNode, rad: int=2, offset: int=0, thr: int=256, vertic
     else:
         expr = ''.join(partial_expr(*pair) for pair in pattern)
         expr += f'sort{len(pattern)} ' + 'drop ' * (len(pattern)//2) + 'swap drop ' * (len(pattern)//2)
-        medianDiff = get_expr(tools)(diff, [expr, ''])
+        medianDiff = get_expr(tools)(diff, [expr] + [''] * (diff.format.num_planes - 1))
     reconstructedMedian = core.std.MakeDiff(diff, medianDiff)
     blurred = core.std.MergeDiff(blurred, reconstructedMedian)
 
@@ -113,9 +115,11 @@ def StabilizeIT(clip: vs.VideoNode, div: float=2.0, initZoom: float=1.0, zoomMax
   RG = tool_function(tools, 'rg', 'RemoveGrain')
   MV = get_mv(tools)
   pf = RG(clip, mode=rgMode)
-  pf = core.resize.Bilinear(clip=pf, width=int(pf.width/div), height=int(pf.height/div))
+  # the small size has to fit the chroma subsampling
+  ssw, ssh = pf.format.subsampling_w, pf.format.subsampling_h
+  pf = core.resize.Bilinear(clip=pf, width=int(pf.width/div) >> ssw << ssw, height=int(pf.height/div) >> ssh << ssh)
   pf = RG(pf, mode=rgMode)
-  pf = core.resize.Bilinear(clip=pf, width=pf.width*div, height=pf.height*div) 
+  pf = core.resize.Bilinear(clip=pf, width=clip.width, height=clip.height)
   _super = MV.Super(clip=pf, blksize=8, overlap=0) 
   vectors = MV.Analyse(super=_super, isb=False)
   globalmotion = MV.DepanAnalyse(clip=pf, vectors=vectors, pixaspect=pixelAspect, error=anaError, thscd1=thSCD1, thscd2=thSCD2)
@@ -136,7 +140,7 @@ def StabilizeIT(clip: vs.VideoNode, div: float=2.0, initZoom: float=1.0, zoomMax
 #  SceneChange: https://github.com/vapoursynth/vs-miscfilters-obsolete
 
 # USAGE:
-# Small_Deflicker(clip, width_clip=width(clip)/4, height_clip=height(clip)/4, preset=2, cnr=False, rep=Dalse) (default values)
+# Small_Deflicker(clip, width_clip=width(clip)/4, height_clip=height(clip)/4, preset=2, cnr=False, rep=True) (default values)
 
 # PRESETS:
 # preset = 1 Soft deflickering (GMJCZP values)
@@ -147,7 +151,7 @@ def StabilizeIT(clip: vs.VideoNode, div: float=2.0, initZoom: float=1.0, zoomMax
 # - Chroma noise reduction it is an experimental attempt to mitigate the side effects of the script
 # By default it is disabled (only for presets 2 and 3)
 # - Repair is an option for certain sources or anime/cartoon content, where ghosting may be evident
-# By default it is disabled (maybe for preset = 1 it is not necessary to activate it)
+# By default it is enabled (maybe for preset = 1 it is not necessary)
 def Small_Deflicker(clip: vs.VideoNode, width: int=0, height: int=0, preset: int=2, cnr: bool=False,rep: bool=True, scd_thscd1: float=400.0,
                     scd_thscd2: float=130.0, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
   
@@ -160,7 +164,7 @@ def Small_Deflicker(clip: vs.VideoNode, width: int=0, height: int=0, preset: int
     raise vs.Error('width: need to be mod 16')
   if height%16 != 0:
     raise vs.Error('height: need to be mod 16')
-  if (preset < 0) or (preset > 3):
+  if (preset < 1) or (preset > 3):
     raise vs.Error('preset not valid (1, 2 or 3)')
 
   small = core.resize.Bicubic(clip, width,height) # can be altered, but ~25% of original resolution seems reasonable
@@ -172,11 +176,11 @@ def Small_Deflicker(clip: vs.VideoNode, width: int=0, height: int=0, preset: int
   else :
     smallModified = deflickerPreset3(small, cnr, zsmooth=zsmooth, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools)
    
-  clip2 = core.std.MakeDiff(small,smallModified,planes=[0, 1, 2])
+  clip2 = core.std.MakeDiff(small,smallModified)
   clip2 = core.resize.Bicubic(clip2, clip.width,clip.height)
-  clip2 = core.std.MakeDiff(clip, clip2, planes=[0, 1, 2])
+  clip2 = core.std.MakeDiff(clip, clip2)
   if rep:
-    return tool_function(tools, 'rg', 'Repair')(clip2, clip, mode=[10, 10, 10])
+    return tool_function(tools, 'rg', 'Repair')(clip2, clip, mode=[10] * clip.format.num_planes)
   return clip2
 
 # Helper
@@ -188,6 +192,14 @@ def toMod(value: int, factor: int=16) -> int:
 def _zsmooth_ns(zsmooth: Union[bool, str]) -> str:
   # The presets take True or the namespace from zsmooth_namespace().
   return zsmooth if isinstance(zsmooth, str) else 'zsmooth'
+
+def _any_chroma(clip: vs.VideoNode) -> list:
+  # Chroma thresholds of TemporalSoften without a limit: float YUV chroma takes at most 0.5.
+  return [127.5, 127.5] if clip.format.sample_type == vs.FLOAT and clip.format.color_family == vs.YUV else [255, 255]
+
+def _smooth_chroma(smooth: Callable[..., vs.VideoNode], clip: vs.VideoNode, threshold: float, strength: float) -> vs.VideoNode:
+  # MSmooth on the chroma planes, GRAY has none.
+  return smooth(clip=clip,threshold=threshold,strength=strength,planes=[1,2]) if clip.format.num_planes > 1 else clip
 
 def deflickerPreset1(sm: vs.VideoNode, zsmooth: Union[bool, str]=False, scd_thscd1: float=400.0, scd_thscd2: float=130.0, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
   if pick_tool(tools, 'msmooth', ('msmoosh', 'std')) == 'msmoosh':
@@ -202,15 +214,15 @@ def deflickerPreset1(sm: vs.VideoNode, zsmooth: Union[bool, str]=False, scd_thsc
     smm = getattr(core, _zsmooth_ns(zsmooth)).TemporalSoften(clip=sm,radius=1, threshold=[6,9,9],scenechange=-1,scalep=True)
   else:
     smm = core.focus2.TemporalSoften2(clip=sm,radius=1,luma_threshold=6,chroma_threshold=9,scenechange=10,mode=2)
-  smm = SMOOTH(clip=smm,threshold=0.8,strength=25.0,planes=[1,2])
+  smm = _smooth_chroma(SMOOTH, smm, 0.8, 25.0)
   smm = core.std.Merge(smm, sm, 0.25)
   smm = core.std.Merge(smm, sm, 0.25)
-  sm = SCDetect(sm, threshold=0.06, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools)
+  smm = SCDetect(smm, threshold=0.06, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools)
   if zsmooth:
-    smm = getattr(core, _zsmooth_ns(zsmooth)).TemporalSoften(clip=sm,radius=2, threshold=[3,5,5],scenechange=-1,scalep=True)
+    smm = getattr(core, _zsmooth_ns(zsmooth)).TemporalSoften(clip=smm,radius=2, threshold=[3,5,5],scenechange=-1,scalep=True)
   else:
-    smm = core.focus2.TemporalSoften2(clip=sm,radius=2,luma_threshold=3,chroma_threshold=5,scenechange=6,mode=2)
-  smm = SMOOTH(clip=smm,threshold=2.0,strength=1.0,planes=[1,2])
+    smm = core.focus2.TemporalSoften2(clip=smm,radius=2,luma_threshold=3,chroma_threshold=5,scenechange=6,mode=2)
+  smm = _smooth_chroma(SMOOTH, smm, 2.0, 1.0)
   return smm
 
 def deflickerPreset2(sm: vs.VideoNode, chroma: bool, zsmooth: Union[bool, str]=False, scd_thscd1: float=400.0, scd_thscd2: float=130.0,
@@ -224,20 +236,20 @@ def deflickerPreset2(sm: vs.VideoNode, chroma: bool, zsmooth: Union[bool, str]=F
     
   sm = SCDetect(sm, threshold=0.24, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools)
   if zsmooth:
-    smm = getattr(core, _zsmooth_ns(zsmooth)).TemporalSoften(clip=sm,radius=1, threshold=[12,255,255],scenechange=-1,scalep=True)
+    smm = getattr(core, _zsmooth_ns(zsmooth)).TemporalSoften(clip=sm,radius=1, threshold=[12] + _any_chroma(sm),scenechange=-1,scalep=True)
   else:
     smm = core.focus2.TemporalSoften2(clip=sm,radius=1,luma_threshold=12,chroma_threshold=255,scenechange=24,mode=2)
-  smm = SMOOTH(clip=smm,threshold=0.8,strength=25.0,planes=[1,2])
+  smm = _smooth_chroma(SMOOTH, smm, 0.8, 25.0)
   smm = core.std.Merge(smm, sm, 0.25)
   smm = core.std.Merge(smm, sm, 0.25)
-  sm = SCDetect(sm, threshold=0.2, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools)
+  smm = SCDetect(smm, threshold=0.2, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools)
   if zsmooth:
-    smm = getattr(core, _zsmooth_ns(zsmooth)).TemporalSoften(clip=sm,radius=2, threshold=[7,255,255],scenechange=-1,scalep=True)
+    smm = getattr(core, _zsmooth_ns(zsmooth)).TemporalSoften(clip=smm,radius=2, threshold=[7] + _any_chroma(sm),scenechange=-1,scalep=True)
   else:
-    smm = core.focus2.TemporalSoften2(clip=sm,radius=2,luma_threshold=7,chroma_threshold=255,scenechange=20,mode=2)
-  smm = SMOOTH(clip=smm,threshold=2.0,strength=1.0,planes=[1,2])
+    smm = core.focus2.TemporalSoften2(clip=smm,radius=2,luma_threshold=7,chroma_threshold=255,scenechange=20,mode=2)
+  smm = _smooth_chroma(SMOOTH, smm, 2.0, 1.0)
 
-  if chroma:
+  if chroma and smm.format.num_planes > 1:
     cnr4 = zsmooth_namespace(tools, 'cnr', ('zsmooth', 'cnr2'), lambda name: name == 'cnr2' or hasattr(core, 'zsmooth'))
     if cnr4:
       import misc
@@ -257,20 +269,20 @@ def deflickerPreset3(sm: vs.VideoNode, chroma: bool, zsmooth: Union[bool, str]=F
     
   sm = SCDetect(sm, threshold=0.24, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools)
   if zsmooth:
-    smm = getattr(core, _zsmooth_ns(zsmooth)).TemporalSoften(clip=sm,radius=1, threshold=[32,255,255],scenechange=-1,scalep=True)
+    smm = getattr(core, _zsmooth_ns(zsmooth)).TemporalSoften(clip=sm,radius=1, threshold=[32] + _any_chroma(sm),scenechange=-1,scalep=True)
   else:
     smm = core.focus2.TemporalSoften2(clip=sm,radius=1,luma_threshold=32,chroma_threshold=255,scenechange=24,mode=2)
-  smm = SMOOTH(clip=smm,threshold=0.8,strength=25.0,planes=[1,2])
+  smm = _smooth_chroma(SMOOTH, smm, 0.8, 25.0)
   smm = core.std.Merge(smm, sm, 0.25)
   smm = core.std.Merge(smm, sm, 0.25)
-  sm = SCDetect(sm, threshold=0.2, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools)
+  smm = SCDetect(smm, threshold=0.2, scd_thscd1=scd_thscd1, scd_thscd2=scd_thscd2, tools=tools)
   if zsmooth:
-    smm = getattr(core, _zsmooth_ns(zsmooth)).TemporalSoften(clip=sm,radius=1, threshold=[12,255,255],scenechange=-1,scalep=True)
+    smm = getattr(core, _zsmooth_ns(zsmooth)).TemporalSoften(clip=smm,radius=2, threshold=[12] + _any_chroma(sm),scenechange=-1,scalep=True)
   else:
-    smm = core.focus2.TemporalSoften2(clip=sm,radius=2,luma_threshold=12,chroma_threshold=255,scenechange=20,mode=2)
-  smm = SMOOTH(clip=smm,threshold=2.0,strength=1.0,planes=[1,2])
+    smm = core.focus2.TemporalSoften2(clip=smm,radius=2,luma_threshold=12,chroma_threshold=255,scenechange=20,mode=2)
+  smm = _smooth_chroma(SMOOTH, smm, 2.0, 1.0)
 
-  if chroma:
+  if chroma and smm.format.num_planes > 1:
     cnr4 = zsmooth_namespace(tools, 'cnr', ('zsmooth', 'cnr2'), lambda name: name == 'cnr2' or hasattr(core, 'zsmooth'))
     if cnr4:
       import misc
@@ -330,9 +342,10 @@ def channel_mixer(rgb: vs.VideoNode, RR: float = 100.0, RG: float = 0.0,   RB: f
     if not rgb.format.color_family == vs.RGB:
         raise ValueError('channel_mixer: input clip must be RGB color_family')
     EXPR = get_expr(tools)
-    return EXPR(rgb, expr = [f'0.01 {RR} * x * 0.01 {RG} * x * + 0.01 {RB} * x * +',
-                                      f'0.01 {GR} * x * 0.01 {GG} * x * + 0.01 {GB} * x * +',
-                                      f'0.01 {BR} * x * 0.01 {BG} * x * + 0.01 {BB} * x * +'])  
+    planes = [core.std.ShufflePlanes(rgb, plane, vs.GRAY) for plane in range(3)]
+    mixed = [EXPR(planes, f'0.01 {r} * x * 0.01 {g} * y * + 0.01 {b} * z * +')
+             for r, g, b in ((RR, RG, RB), (GR, GG, GB), (BR, BG, BB))]
+    return core.std.ShufflePlanes(mixed, [0, 0, 0], vs.RGB)
 
 # Port from AVILs Avisynth version: https://forum.doom9.org/showthread.php?t=185261
 # Required masktools2, mvtools2
@@ -447,10 +460,11 @@ def maskedCAS(clip: vs.VideoNode, strength: float=0.2, tools: Optional[Mapping[s
   if (strength < 0) or (strength > 1):
     raise vs.Error('strength not valid (range: [0-1]')
   import misc
-  iMask = core.std.Levels(clip=clip, min_in=0, gamma=2, max_in=2 << clip.format.bits_per_sample -1)
-  eMask = core.std.Sobel(clip=iMask, planes=[0]).std.InvertMask().std.Levels(min_in=0, gamma=2, max_in=2 << clip.format.bits_per_sample -1)
+  peak = 1.0 if clip.format.sample_type == vs.FLOAT else (1 << clip.format.bits_per_sample) - 1
+  iMask = core.std.Levels(clip=clip, min_in=0, gamma=2, max_in=peak)
+  eMask = core.std.Sobel(clip=iMask, planes=[0]).std.InvertMask().std.Levels(min_in=0, gamma=2, max_in=peak)
   eMask = _boxblur_fn(tools)(eMask)
-  sharp = core.cas.CAS(clip=clip, sharpness=1)
+  sharp = CAS(clip, sharpness=1)
   return misc.Overlay(base=clip, overlay=sharp, mask=eMask, opacity=strength, tools=tools)
   
   
@@ -460,6 +474,8 @@ def maskedCAS(clip: vs.VideoNode, strength: float=0.2, tools: Optional[Mapping[s
 # the default 'enhance' seems to be too high for normal usage, best start with 1 and increase it slowly
 # gblur has no visible effect, as in the original: there it is the chroma variance of the already desaturated copy
 def ContrastMask(clip: vs.VideoNode, gblur: float = 20.0, enhance: float = 10.0, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
+    if clip.format.color_family == vs.RGB:
+        raise vs.Error('ContrastMask: RGB is not supported')
     enhance = max(0.0, min(enhance, 10.0)) * 0.1
     EXPR = get_expr(tools)
 
@@ -498,15 +514,18 @@ def ContrastMask(clip: vs.VideoNode, gblur: float = 20.0, enhance: float = 10.0,
         photoshop_overlay = EXPR(photoshop_overlay, to_normalised)
 
     # Merge the original and overlay clips
-    photoshop_overlay = core.std.ShufflePlanes([photoshop_overlay, clip], planes=[0, 1, 2], colorfamily=vs.YUV)
+    if clip.format.color_family == vs.YUV:
+        photoshop_overlay = core.std.ShufflePlanes([photoshop_overlay, clip], planes=[0, 1, 2], colorfamily=vs.YUV)
     merged = core.std.Merge(clip, photoshop_overlay, weight=enhance)
 
     return merged
 
 
 def HaloBuster(input: vs.VideoNode, a: int = 32, h: float = 6.4, thr: float = 1.0, elast: float = 1.5, tools: Optional[Mapping[str, str]] = None) -> vs.VideoNode:
+    if input.format.color_family == vs.RGB:
+        raise vs.Error('HaloBuster: RGB is not supported')
     # Luma as gray at the input bit depth, so ShufflePlanes can put the input chroma back
-    gray_format = core.query_video_format(vs.GRAY, vs.INTEGER, input.format.bits_per_sample, 0, 0)
+    gray_format = core.query_video_format(vs.GRAY, input.format.sample_type, input.format.bits_per_sample, 0, 0)
     gray = input.resize.Point(format=gray_format)
     
     # Add borders for padding
@@ -526,8 +545,11 @@ def HaloBuster(input: vs.VideoNode, a: int = 32, h: float = 6.4, thr: float = 1.
             mask = core.std.Sobel(blurred, planes=0)
 
     
-    max_pixel_value = (1 << gray.format.bits_per_sample) - 1
-    mask = core.std.Lut(mask, function=lambda x: int(min(max((x / max_pixel_value - 0.24) * 3.2, 0.0), 1.0) * max_pixel_value))
+    if gray.format.sample_type == vs.FLOAT:
+        mask = get_expr(tools)(mask, 'x 0.24 - 3.2 * 0 max 1 min')
+    else:
+        max_pixel_value = (1 << gray.format.bits_per_sample) - 1
+        mask = core.std.Lut(mask, function=lambda x: int(min(max((x / max_pixel_value - 0.24) * 3.2, 0.0), 1.0) * max_pixel_value))
     mask = core.std.Maximum(mask)
     mask = core.std.Inflate(mask)
 
@@ -540,6 +562,9 @@ def HaloBuster(input: vs.VideoNode, a: int = 32, h: float = 6.4, thr: float = 1.
     
     # Crop the added borders
     crop = core.std.CropRel(limit, left=a, top=a, right=a, bottom=a)
+
+    if input.format.color_family == vs.GRAY:
+        return crop
 
     # Combine the final planes to get the final output
     final = core.std.ShufflePlanes([crop, input], planes=[0, 1, 2], colorfamily=vs.YUV)

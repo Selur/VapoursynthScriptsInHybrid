@@ -250,6 +250,9 @@ def RGBColor(clip: vs.VideoNode, color: Optional[str] = None, matrix: Optional[U
           5 if (clip.width <= 1056) and (clip.height < 600) else \
           9 if (clip.width > 1920) and (clip.height > 1080) else 1
 
+        # zimg converts RGB to neither of them without more colorspace parameters
+        if MatrixNum in (0, 10): raise vs.Error(f'{RCE}Matrix {MatrixNum} is not supported for a YUV or GRAY source')
+
 # -------------------------------------------------------------------------------
 #            Color Range
 # -------------------------------------------------------------------------------
