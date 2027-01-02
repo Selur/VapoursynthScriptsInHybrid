@@ -206,6 +206,17 @@ def _overlay(base: vs.VideoNode, ov: vs.VideoNode, mask: vs.VideoNode) -> vs.Vid
     return core.std.ShufflePlanes(planes, [0, 0, 0], vs.YUV)
 
 
+def _overlay_black(base: vs.VideoNode, mask: vs.VideoNode) -> vs.VideoNode:
+    # Overlay(base, black Y8 clip, mask=Y8) on YV12: blended per luma position with the chroma doubled, then the rounded 2x2 mean (chroma at mask edges can be 1 off the original)
+    luma = _expr([_plane(base, 0), mask], 'x x y 0.0039215688593685627 * * - 0.5 + trunc')
+    w, h = mask.width // 2, mask.height // 2
+    taps = [core.resize.Point(mask, w, h, src_left=dx, src_top=dy) for dx in (-0.5, 0.5) for dy in (-0.5, 0.5)]
+    tap = lambda name: f'x 128 x - {name} 0.0039215688593685627 * * + 0.5 + trunc'  # noqa: E731
+    chroma = f'{tap("y")} {tap("z")} + {tap("a")} + {tap("b")} + 2 + 4 / floor'
+    planes = [luma] + [_expr([_plane(base, p)] + taps, chroma) for p in (1, 2)]
+    return core.std.ShufflePlanes(planes, [0, 0, 0], vs.YUV)
+
+
 def _paste(base: vs.VideoNode, patch: vs.VideoNode, x: int, y: int) -> vs.VideoNode:
     # Overlay(base, patch, x=, y=) without mask, plane by plane
     if base.format.num_planes == 1:
@@ -1071,7 +1082,12 @@ def _fit_view(view: vs.VideoNode, clp: vs.VideoNode) -> vs.VideoNode:
     else:
         view = core.resize.Bilinear(view, max(2, int(view.width * scale) & ~1), max(2, int(view.height * scale) & ~1))
     rgb = view.format.color_family == vs.RGB
-    view = core.std.AddBorders(view, right=clp.width - view.width, bottom=clp.height - view.height, color=[0, 0, 0] if rgb else [16, 128, 128])
+    gray = view.format.color_family == vs.GRAY
+    view = core.std.AddBorders(view, right=clp.width - view.width, bottom=clp.height - view.height, color=[0, 0, 0] if rgb else [0] if gray else [16, 128, 128])
+    if gray and clp.format.color_family != vs.GRAY:
+        # a mask view: its values as luma with neutral chroma, black where the view ends
+        neutral = core.std.BlankClip(view, color=128)
+        view = core.std.ShufflePlanes([view, neutral, neutral], [0, 0, 0], vs.YUV)
     if clp.format.color_family == vs.GRAY:
         view = core.std.ShufflePlanes(view, 0, vs.GRAY) if not rgb else core.resize.Point(view, format=vs.GRAY8, matrix_s='709')
     view = core.resize.Point(view, format=clp.format.id, matrix_s='709') if rgb and clp.format.color_family != vs.RGB else core.resize.Point(view, format=clp.format.id)
@@ -1148,7 +1164,10 @@ def InpaintDelogo(clp: vs.VideoNode, mask: Union[str, vs.VideoNode, None] = None
     Inflate: 0..8 pixels; the original allows 0..2, values above 2 are an extension of this port.
     Track: 1 = the logo moves: "mask" is searched in every frame inside "Loc" (TrackLogo(), Inflate grows the found shape, TrackTh is the
       lowest match that counts, 0..1); Inpaint mode only, an extension of this port.
-    Show: 1 or 2, the original's grids of masks and delogo steps (Loc area, RGB24, another size than the input); 3..12 are not ported.
+    Show: 1 or 2, the original's grids of masks and delogo steps (Loc area, RGB24, another size than the input). The mask views of the
+      dynamic masks (Inpaint mode): 3 the DynMask=3 mask ahead of the temporal merge, 4 the dynamic mask (Loc area), 5 the dynamic pp
+      mask in the whole frame, 6 the halo mask of DynMask3H or the dark mask of DynMask=4, 10 source over masked source over mask and
+      11 the masked source for DynMask 2/5/6/7. 7, 8, 9 (analysis frames) and 12 (subtitle scan) are not ported.
     Temporal: 0..100 neighbour frames on each side that may show the hidden pixels (motion around Loc, block-wise); only the rest
       is inpainted. Inpaint mode with a static mask only; an extension of this port.
     tools: implementation per family (helpers.pick_tool()): expr (akarin, cranexpr), rg (zsmooth, neo_smo, rgvs),
@@ -1191,7 +1210,7 @@ def InpaintDelogo(clp: vs.VideoNode, mask: Union[str, vs.VideoNode, None] = None
             raise _error('"Track" can\'t be used with "Temporal".')
         mask = TrackLogo(clp, mask, Loc=Loc, Grow=Inflate, TrackTh=TrackTh)
     dyn_opts['KillShape'] = KillShape
-    dyn = _dyn_settings(dyn_opts, mode, mask)
+    dyn = _dyn_settings(dyn_opts, mode, mask, Show)
     dynmask = dyn['DynMask']
     if (mask is None or mask == '') and dynmask in (0, 1) or (mask is None or mask == '') and dynmask == 2 and mode == 'both':
         raise _error('You have to define the "mask" string')
@@ -1219,8 +1238,18 @@ def InpaintDelogo(clp: vs.VideoNode, mask: Union[str, vs.VideoNode, None] = None
         raise _error('"NoBorderAt" string must be \'top\', \'bottom\', \'left\', \'right\' or \'none\'.')
     if mode == 'inpaint' and 4 < mShow < 9:
         raise _error('Calculating the meaning of life and everything. Meanwhile RTM.')
-    if Show > 2:
-        raise _error(f'"Show={Show}" is not supported yet (only 1 and 2).')
+    if Show in (7, 8, 9, 12):
+        raise _error(f'"Show={Show}" is not supported yet.')
+    if Show > 2 and mode != 'inpaint':
+        raise _error(f'"Show={Show}" shows a dynamic mask of the "Inpaint" mode.')
+    if Show == 3 and dynmask != 3:
+        raise _error('"Show=3" is only for the "DynMask=3".')
+    if Show in (4, 5) and dynmask == 0:
+        raise _error(f'"Show={Show}" is only for the dynamic masks.')
+    if Show == 6 and dyn['DynMask3H'] == 0 and dynmask != 4:
+        raise _error('"Show=6" parameter is only for "DynMask3H" & "DynMask=4" mask.')
+    if Show in (10, 11) and dynmask not in (2, 5, 6, 7):
+        raise _error(f'"Show={Show}" is only for DynMask=2/5/6/7.')
     if Show and Temporal:
         raise _error('"Show" can\'t be used with "Temporal".')
     if mode != 'inpaint' and KillShape:
@@ -1297,6 +1326,8 @@ def InpaintDelogo(clp: vs.VideoNode, mask: Union[str, vs.VideoNode, None] = None
     basemask = _balloon_px(basemask_p, Inflate)
     if Inflate > 2 and not (isinstance(mask, vs.VideoNode) and mask.num_frames > 1):
         _check_inflate_border(basemask_p, basemask, a, b, clp.width - a - loc_w, clp.height - b - loc_h)
+    if Show > 2:
+        return _dynamic_view(clp, inyv12, mask, dyn, Show, oppm, a, b, whole)
     if Temporal:
         if mode != 'inpaint' or dynmask or (isinstance(mask, vs.VideoNode) and mask.num_frames > 1):
             raise _error('"Temporal" works only in "Inpaint" mode with a static mask.')
@@ -1612,6 +1643,9 @@ def _patch(c: vs.VideoNode, path: str) -> vs.VideoNode:
     return _expr([c, patch * c.num_frames], 'y y 128 / floor + M! x 256 M@ - * 255 M@ * + 128 + 256 / floor')
 
 
+# AddBorders(color=$F0F080) of the original's Show 10 on a YV12 clip
+_SHOW_BORDER = [211, 79, 136]
+
 _DYN_DEFAULTS: Dict[str, Any] = {
     'DynMask': 0, 'DynTune': 200, 'DynTuneInf': 0, 'DynColor': 0, 'DynColorTol': 10, 'DynColorInf': 1, 'DynTEdge': 0,
     'DynTEdgeThY': 20, 'DynTEdgeInf': 2, 'DynInflate': 0, 'KillNoise': 0, 'KillBlobs': 0, 'preBlobs': 0, 'RePass': 0,
@@ -1627,7 +1661,7 @@ _DYN_RANGES: Dict[str, Tuple[int, int]] = {
 }
 
 
-def _dyn_settings(d: Dict[str, Any], mode: str, mask: Any) -> Dict[str, Any]:
+def _dyn_settings(d: Dict[str, Any], mode: str, mask: Any, show: int = 0) -> Dict[str, Any]:
     if isinstance(mask, vs.VideoNode) and mask.num_frames > 1:
         d['DynMask'] = 1
     if d['ClpBlend'] is None:
@@ -1651,7 +1685,7 @@ def _dyn_settings(d: Dict[str, Any], mode: str, mask: Any) -> Dict[str, Any]:
         raise _error('"mask" is not a dynamic mask.')
     if dyn == 0 and isinstance(mask, vs.VideoNode) and mask.num_frames > 1:
         raise _error('"mask" is a dynamic mask when expected a static mask.')
-    if dyn == 3 and (d['ClpBlend'] == 0 or d['DynPostTune'] == 0):
+    if dyn == 3 and show != 3 and (d['ClpBlend'] == 0 or d['DynPostTune'] == 0):
         raise _error('There is nothing to do with these settings, fine tune this mask in "Show=3".')
     if d['RePass'] and dyn != 3:
         raise _error('"RePass" parameter is only for "DynMask=3" method.')
@@ -1717,9 +1751,35 @@ def _color_mask(inyv12: vs.VideoNode, d: Dict[str, Any], is_hd: bool) -> vs.Vide
     return _mtballoon2px(m, d['DynColorInf'])
 
 
+def _dynamic_view(clp: vs.VideoNode, inyv12: vs.VideoNode, mask: Any, d: Dict[str, Any], show: int, oppm: int, a: int, b: int,
+                  whole: bool) -> vs.VideoNode:
+    # the original's Show 3/4/5/6/10/11: masks of the dynamic mask instead of the result
+    views: Dict[str, vs.VideoNode] = {}
+    dyn_mask = _dynamic_mask(inyv12, mask, 'inpaint', d, clp.width > 1024, None, views)
+    if show == 3:
+        return views['pre3']
+    if show == 4:
+        return dyn_mask
+    if show == 5:
+        pp_mask = _mtballoon_gr(dyn_mask, oppm)
+        if whole:
+            return pp_mask
+        black = core.std.BlankClip(pp_mask, width=clp.width, height=clp.height, color=0)
+        return _paste(black, pp_mask, a, b)
+    if show == 6:
+        return views['halo']
+    tune = views['tune']
+    masked = _overlay_black(inyv12, core.std.Invert(tune))
+    if show == 11:
+        return masked
+    border = dict(top=2, color=_SHOW_BORDER)
+    return core.std.StackVertical([inyv12, core.std.AddBorders(masked, **border), core.std.AddBorders(_gray_to_yuv420(tune), **border)])
+
+
 def _dynamic_mask(inyv12: vs.VideoNode, mask: Any, mode: str, d: Dict[str, Any], is_hd: bool,
-                  logo_deblend: Optional[vs.VideoNode]) -> vs.VideoNode:
-    # DynamicMask of the original, without the upscaling variants of the subtitle extraction
+                  logo_deblend: Optional[vs.VideoNode], views: Optional[Dict[str, vs.VideoNode]] = None) -> vs.VideoNode:
+    # DynamicMask of the original, without the upscaling variants of the subtitle extraction; views collects the masks Show displays
+    views = {} if views is None else views
     dyn = d['DynMask']
     iny8 = _plane(inyv12, 0)
     if dyn == 1:
@@ -1747,16 +1807,16 @@ def _dynamic_mask(inyv12: vs.VideoNode, mask: Any, mode: str, d: Dict[str, Any],
                 tedge = _inpand(_expand(_mtballoon2px(tedge, d['DynTEdgeInf'])))
         if dyn == 5:
             assert col is not None
-            dm = col
+            dm = views['tune'] = col
         elif dyn == 6:
             assert lvl is not None
-            dm = lvl
+            dm = views['tune'] = lvl
         elif dyn == 7:
             assert tedge is not None
-            dm = tedge
+            dm = views['tune'] = tedge
         elif dyn == 4:
             white = _thr(iny8, d['DynTune'])
-            dark = _thr(iny8, d['DynMask4H'])
+            dark = views['halo'] = _thr(iny8, d['DynMask4H'])
             frame = numpy.full((inyv12.height, inyv12.width), 255, numpy.uint8)
             frame[8:-8, 8:-8] = 0
             border = _hysteresis4(_frame_clip(frame, inyv12.num_frames), dark)
@@ -1768,9 +1828,14 @@ def _dynamic_mask(inyv12: vs.VideoNode, mask: Any, mode: str, d: Dict[str, Any],
                 if extra is not None:
                     combo = core.std.Expr([combo, extra], 'x y min')
             if dyn == 2:
-                dm = combo
+                dm = views['tune'] = combo
             else:
-                m3 = _thr(_clipblend(combo, d['ClpBlend']), 255 - d['DynPostTune'])
+                m3 = combo
+                if d['ClpBlend']:
+                    m3 = _clipblend(m3, d['ClpBlend'])
+                    if d['DynPostTune']:
+                        m3 = _thr(m3, 255 - d['DynPostTune'])
+                views['pre3'] = m3
                 dm = _trimergage(m3, d['Dyn3Seq'], d['ClpBlend'])
     if d['KillBlobs']:
         dm = _kill_balloon(dm, d['KillBlobs'], d['preBlobs'])
@@ -1794,6 +1859,7 @@ def _dynamic_mask(inyv12: vs.VideoNode, mask: Any, mode: str, d: Dict[str, Any],
                 halo = _mtballoon_px(halo, d['KillNoiseH'])
             if d['rePassH']:
                 halo = _repass(halo, d['Dyn3Seq'], d['ClpBlend'], d['KillNoiseH'])
+            views['halo'] = halo
             dm = _repass(_hysteresis8(halo, dm), d['Dyn3Seq'], d['ClpBlend'])
     if d['KillShape']:
         dm = _mtballoon_px(dm, 99)
