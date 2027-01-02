@@ -1091,13 +1091,21 @@ def detect_chroma_shift(clip: vs.VideoNode, frames: Optional[Sequence[int]] = No
     picked = _frames(clip, frames, samples, skip)
     sampled = _splice(clip, picked)
     u0 = _crop(_raw(sampled, 1), _plane_crop(clip, 1, crop))
-    y = core.resize.Bicubic(_crop(_raw(sampled), crop), u0.width, u0.height)
+    # the luma as the chroma samples see it: left sited chroma sits half a luma pixel left of the centre of its pair
+    props = sampled.get_frame(0).props
+    location = int(props.get('_ChromaLocation', 0))
+    sw, sh = clip.format.subsampling_w, clip.format.subsampling_h
+    left = -0.5 if sw and location in (0, 2, 4) else 0.0
+    top = (-0.5 if location in (2, 3) else 0.5 if location in (4, 5) else 0.0) if sh else 0.0
+    y = core.resize.Bicubic(_crop(_raw(sampled), crop), u0.width, u0.height, src_left=left, src_top=top)
+    # the fields of vertically subsampled interlaced chroma sit at their own heights: no vertical answer there
+    measured = 'h' if sh and int(props.get('_FieldBased', 0)) in (1, 2) else 'hv'
     ey = core.std.Sobel(y)
     shifts = [s / 2.0 for s in range(-4, 5)]
     stats: List[Tuple[vs.VideoNode, List[str]]] = []
     for plane in (1, 2):
         c = _crop(_raw(sampled, plane), _plane_crop(clip, plane, crop))
-        for axis in ('h', 'v'):
+        for axis in measured:
             for i, s in enumerate(shifts):
                 moved = core.resize.Bicubic(c, src_left=s) if axis == 'h' else core.resize.Bicubic(c, src_top=s)
                 ec = core.std.Sobel(moved)
@@ -1108,28 +1116,20 @@ def detect_chroma_shift(clip: vs.VideoNode, frames: Optional[Sequence[int]] = No
     findings: List[Dict[str, Any]] = []
     found: Dict[str, Dict[str, float]] = {}
     zero = shifts.index(0.0)
+    # one correlation curve over all samples per plane and axis: its peak counts when it beats no shift by 3 %
     for plane in (1, 2):
-        for axis in ('h', 'v'):
-            best: List[int] = []
-            gains: List[float] = []
-            for v in values:
-                corr = []
-                for i in range(len(shifts)):
-                    key = 'C%d%s%d' % (plane, axis, i)
-                    energy = v[key + 'eAverage']
-                    corr.append(v[key + 'xAverage'] / math.sqrt(energy) if energy > 1e-9 else 0.0)
-                i_best = max(range(len(shifts)), key=lambda i: corr[i])
-                best.append(i_best)
-                gains.append(corr[i_best] / corr[zero] if corr[zero] > 1e-9 else 1.0)
-            if not best:
+        for axis in measured:
+            corr = []
+            for i in range(len(shifts)):
+                key = 'C%d%s%d' % (plane, axis, i)
+                energy = sum(v[key + 'eAverage'] for v in values)
+                corr.append(sum(v[key + 'xAverage'] for v in values) / math.sqrt(energy) if energy > 1e-9 else 0.0)
+            if not values or corr[zero] <= 1e-9:
                 continue
-            mode = statistics.mode(best)
-            agree = best.count(mode) / len(best)
-            gain = statistics.median(gains)
-            if mode != zero and agree >= 0.75 and gain > 1.03:
-                found.setdefault('uv'[plane - 1], {})[axis] = shifts[mode]
+            best = max(range(len(shifts)), key=lambda i: corr[i])
+            if best != zero and corr[best] / corr[zero] > 1.03:
+                found.setdefault('uv'[plane - 1], {})[axis] = shifts[best]
     if found:
-        sw, sh = clip.format.subsampling_w, clip.format.subsampling_h
         luma = {p: {a: s * (1 << (sw if a == 'h' else sh)) for a, s in axes.items()} for p, axes in found.items()}
         findings.append(_finding('chromaShift', 0.6, [[0, clip.num_frames - 1]], picked[:5],
                                  max(abs(s) for axes in luma.values() for s in axes.values()),
